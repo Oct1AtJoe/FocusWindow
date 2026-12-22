@@ -1,0 +1,1369 @@
+use super::*;
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
+use windows_sys::core::GUID;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+};
+use windows_sys::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
+
+pub const PULSE: usize = 3;
+pub const RESTORE: usize = 4;
+pub const TRAY_INPUT: usize = 5;
+pub const TRAY_FLASH: usize = 7;
+pub const PULSE_STATE: u32 = WM_APP + 7;
+const INTERVAL: u32 = 450;
+
+// 创建 32bpp 带 1px alpha=1（0.39% 肉眼全透明）的现代透明图标，确保 Windows 11 托盘整体闪灭。
+unsafe fn blank_icon(base: HICON) -> HICON {
+    let mut info = ICONINFO::default();
+    let (w, h) = if GetIconInfo(base, &mut info) != 0 {
+        let mut bitmap = BITMAP::default();
+        let size = if GetObjectW(
+            info.hbmColor,
+            size_of::<BITMAP>() as _,
+            (&mut bitmap as *mut BITMAP).cast(),
+        ) != 0
+        {
+            (bitmap.bmWidth.max(16), bitmap.bmHeight.max(16))
+        } else {
+            (32, 32)
+        };
+        DeleteObject(info.hbmColor);
+        DeleteObject(info.hbmMask);
+        size
+    } else {
+        (32, 32)
+    };
+    let dc = CreateCompatibleDC(null_mut());
+    if dc.is_null() {
+        return null_mut();
+    }
+    let dib = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as _,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ptr = null_mut();
+    let color = CreateDIBSection(dc, &dib, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+    let mask_stride = (w as usize).div_ceil(16) * 2;
+    let mask_bits = vec![0xffu8; mask_stride * h as usize];
+    let mask = CreateBitmap(w, h, 1, 1, mask_bits.as_ptr().cast());
+    let mut result = null_mut();
+    if !color.is_null() && !mask.is_null() {
+        if !ptr.is_null() {
+            let pixels = std::slice::from_raw_parts_mut(ptr.cast::<u32>(), (w * h) as usize);
+            pixels.fill(0);
+            pixels[0] = 0x0100_0000;
+        }
+        let blank_info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        result = CreateIconIndirect(&blank_info);
+    }
+    if !color.is_null() {
+        DeleteObject(color);
+    }
+    if !mask.is_null() {
+        DeleteObject(mask);
+    }
+    DeleteDC(dc);
+    result
+}
+
+// 托盘图标专职整体闪烁，不再让任务栏按钮闪烁或切换主窗口图标。
+pub struct Pulse {
+    base: HICON,
+    blank: HICON,
+    running: bool,
+    lit: bool,
+}
+impl Pulse {
+    pub unsafe fn new() -> Self {
+        let base = LoadIconW(GetModuleHandleW(null()), 101 as _);
+        Self {
+            base,
+            blank: blank_icon(base),
+            running: false,
+            lit: false,
+        }
+    }
+    pub fn icon(&self) -> HICON {
+        if self.lit && !self.blank.is_null() {
+            self.blank
+        } else {
+            self.base
+        }
+    }
+    pub fn state_bits(&self) -> isize {
+        (self.running as isize) | ((self.lit as isize) << 1)
+    }
+    pub fn tick(&mut self) {
+        self.lit = self.running && !self.lit;
+    }
+    pub unsafe fn sync(&mut self, w: HWND, pending: bool) {
+        if pending == self.running {
+            return;
+        }
+        self.running = pending;
+        if pending {
+            SetTimer(w, PULSE, INTERVAL, None);
+        } else {
+            KillTimer(w, PULSE);
+        }
+        self.tick();
+    }
+}
+impl Drop for Pulse {
+    fn drop(&mut self) {
+        if !self.blank.is_null() {
+            unsafe {
+                DestroyIcon(self.blank);
+            }
+        }
+    }
+}
+
+// 1:1 复刻 Kettu 的任务栏数字角标算法（#FF3B30 红圆 + 白色矢量抗锯齿数字，1..9 / 9+），
+// 通过 Windows 标准 ITaskbarList3::SetOverlayIcon 叠加显示，与 Kettu 在本机任务栏位置和观感一致。
+pub fn badge_label(count: u32) -> Option<String> {
+    if count == 0 {
+        None
+    } else if count > 9 {
+        Some("9+".into())
+    } else {
+        Some(count.to_string())
+    }
+}
+
+fn arc_points(cx: f32, cy: f32, rx: f32, ry: f32, from: f32, to: f32) -> Vec<(f32, f32)> {
+    let steps = ((to - from).abs() / 15.0).ceil().max(4.0) as usize;
+    (0..=steps)
+        .map(|i| {
+            let deg = from + (to - from) * (i as f32) / (steps as f32);
+            let rad = deg.to_radians();
+            (cx + rx * rad.cos(), cy + ry * rad.sin())
+        })
+        .collect()
+}
+
+fn glyph_strokes(ch: char) -> Vec<Vec<(f32, f32)>> {
+    match ch {
+        '0' => vec![arc_points(0.3, 0.5, 0.22, 0.4, 0.0, 360.0)],
+        '1' => vec![vec![(0.14, 0.22), (0.34, 0.1), (0.34, 0.9)]],
+        '2' => {
+            let mut pts = arc_points(0.3, 0.32, 0.22, 0.22, 200.0, 400.0);
+            pts.push((0.08, 0.9));
+            pts.push((0.52, 0.9));
+            vec![pts]
+        }
+        '3' => vec![
+            arc_points(0.28, 0.29, 0.2, 0.19, 210.0, 450.0),
+            arc_points(0.28, 0.69, 0.23, 0.21, 270.0, 510.0),
+        ],
+        '4' => vec![vec![(0.42, 0.9), (0.42, 0.1), (0.06, 0.66), (0.56, 0.66)]],
+        '5' => {
+            let mut pts = vec![(0.5, 0.1), (0.14, 0.1), (0.12, 0.46)];
+            pts.extend(arc_points(0.3, 0.64, 0.22, 0.26, 235.0, 515.0));
+            vec![pts]
+        }
+        '6' => vec![
+            arc_points(0.3, 0.66, 0.22, 0.24, 0.0, 360.0),
+            arc_points(0.5, 0.62, 0.42, 0.52, 180.0, 260.0),
+        ],
+        '7' => vec![vec![(0.06, 0.1), (0.54, 0.1), (0.22, 0.9)]],
+        '8' => vec![
+            arc_points(0.3, 0.29, 0.19, 0.19, 0.0, 360.0),
+            arc_points(0.3, 0.69, 0.23, 0.21, 0.0, 360.0),
+        ],
+        '9' => vec![
+            arc_points(0.3, 0.34, 0.22, 0.24, 0.0, 360.0),
+            arc_points(0.1, 0.38, 0.42, 0.52, 0.0, 80.0),
+        ],
+        '+' => vec![
+            vec![(0.3, 0.27), (0.3, 0.73)],
+            vec![(0.07, 0.5), (0.53, 0.5)],
+        ],
+        _ => vec![],
+    }
+}
+
+fn dist_to_segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq == 0.0 {
+        0.0
+    } else {
+        (((px - a.0) * dx + (py - a.1) * dy) / len_sq).clamp(0.0, 1.0)
+    };
+    (px - (a.0 + t * dx)).hypot(py - (a.1 + t * dy))
+}
+
+// 渲染预乘 BGRA u32 像素（0xAARRGGBB），与 Win32 32bpp 透明图标内存布局完全一致。
+pub fn render_badge_pixels(label: &str, size: i32) -> Vec<u32> {
+    let s = size.max(16) as f32;
+    let chars: Vec<char> = label.chars().collect();
+    let glyph_h = s * if chars.len() > 1 { 0.46 } else { 0.56 };
+    let glyph_w = glyph_h * 0.6;
+    let gap = glyph_h * 0.04;
+    let total_w = chars.len() as f32 * glyph_w + chars.len().saturating_sub(1) as f32 * gap;
+    let left = (s - total_w) / 2.0;
+    let top = (s - glyph_h) / 2.0;
+    let half_stroke = glyph_h * 0.17 / 2.0;
+    let mut segs: Vec<((f32, f32), (f32, f32))> = Vec::new();
+    for (idx, ch) in chars.into_iter().enumerate() {
+        let x0 = left + idx as f32 * (glyph_w + gap);
+        for stroke in glyph_strokes(ch) {
+            let pts: Vec<(f32, f32)> = stroke
+                .into_iter()
+                .map(|(x, y)| (x0 + x * glyph_h, top + y * glyph_h))
+                .collect();
+            for pair in pts.windows(2) {
+                segs.push((pair[0], pair[1]));
+            }
+        }
+    }
+    let dim = size.max(16) as usize;
+    let mut pixels = vec![0u32; dim * dim];
+    let center = s / 2.0;
+    let radius = s / 2.0 - 0.25;
+    for y in 0..dim {
+        for x in 0..dim {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let disc = (radius - (px - center).hypot(py - center) + 0.5).clamp(0.0, 1.0);
+            if disc == 0.0 {
+                continue;
+            }
+            let mut nearest = f32::INFINITY;
+            for &(a, b) in &segs {
+                nearest = nearest.min(dist_to_segment(px, py, a, b));
+            }
+            let ink = (half_stroke - nearest + 0.5).clamp(0.0, 1.0);
+            // #FF3B30 -> #FFFFFF 按 ink 混合，再与圆盘抗锯齿 alpha 预乘。
+            let r = 255.0 * disc;
+            let g = (59.0 + (255.0 - 59.0) * ink) * disc;
+            let b = (48.0 + (255.0 - 48.0) * ink) * disc;
+            let a = (disc * 255.0).round() as u32;
+            let ru = r.round() as u32;
+            let gu = g.round() as u32;
+            let bu = b.round() as u32;
+            pixels[y * dim + x] = (a << 24) | (ru << 16) | (gu << 8) | bu;
+        }
+    }
+    pixels
+}
+
+unsafe fn create_badge_icon(label: &str, size: i32) -> HICON {
+    let dim = size.max(16);
+    let dc = CreateCompatibleDC(null_mut());
+    if dc.is_null() {
+        return null_mut();
+    }
+    let dib = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as _,
+            biWidth: dim,
+            biHeight: -dim,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ptr = null_mut();
+    let color = CreateDIBSection(dc, &dib, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+    let mask_stride = (dim as usize).div_ceil(16) * 2;
+    let mask_bits = vec![0u8; mask_stride * dim as usize];
+    let mask = CreateBitmap(dim, dim, 1, 1, mask_bits.as_ptr().cast());
+    let mut result = null_mut();
+    if !color.is_null() && !mask.is_null() {
+        if !ptr.is_null() {
+            let src = render_badge_pixels(label, dim);
+            std::slice::from_raw_parts_mut(ptr.cast::<u32>(), (dim * dim) as usize)
+                .copy_from_slice(&src);
+        }
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        result = CreateIconIndirect(&info);
+    }
+    if !color.is_null() {
+        DeleteObject(color);
+    }
+    if !mask.is_null() {
+        DeleteObject(mask);
+    }
+    DeleteDC(dc);
+    result
+}
+
+pub struct TaskbarBadge {
+    list: Option<windows::Win32::UI::Shell::ITaskbarList3>,
+    cache: HashMap<(String, i32), HICON>,
+    shown: u32,
+    shown_size: i32,
+}
+
+impl TaskbarBadge {
+    pub unsafe fn new() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        Self {
+            list: None,
+            cache: HashMap::new(),
+            shown: 0,
+            shown_size: 0,
+        }
+    }
+    unsafe fn connect() -> Option<windows::Win32::UI::Shell::ITaskbarList3> {
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
+        CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+            .ok()
+            .filter(|tb| tb.HrInit().is_ok())
+    }
+
+    // Electron 可直接通过 AddTab 重新注册按钮，即使窗口仍是 WS_CHILD。
+    pub unsafe fn set_tab(&mut self, hwnd: HWND, visible: bool) {
+        if self.list.is_none() {
+            self.list = Self::connect();
+        }
+        if let Some(tb) = &self.list {
+            let w = windows::Win32::Foundation::HWND(hwnd);
+            let result = if visible {
+                tb.AddTab(w)
+            } else {
+                tb.DeleteTab(w)
+            };
+            if result.is_err() {
+                self.list = None;
+            }
+        }
+    }
+
+    pub unsafe fn sync(&mut self, host: HWND, total_unread: u32) {
+        let dpi = GetDpiForWindow(host).clamp(96, 480);
+        let size = GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16);
+        if self.shown == total_unread && self.shown_size == size {
+            return;
+        }
+        self.apply(host, total_unread, size);
+    }
+
+    pub unsafe fn reapply(&mut self, host: HWND, total_unread: u32) {
+        let dpi = GetDpiForWindow(host).clamp(96, 480);
+        let size = GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16);
+        self.apply(host, total_unread, size);
+    }
+
+    unsafe fn apply(&mut self, host: HWND, total_unread: u32, size: i32) {
+        // Explorer 重建或按钮未就绪时可能失败，仅缓存成功的提交。
+        self.shown_size = 0;
+        if self.list.is_none() {
+            self.list = Self::connect();
+        }
+        let Some(tb) = &self.list else {
+            return;
+        };
+        let whwnd = windows::Win32::Foundation::HWND(host);
+        let icon = if let Some(label) = badge_label(total_unread) {
+            let key = (label.clone(), size);
+            let icon = *self
+                .cache
+                .entry(key.clone())
+                .or_insert_with(|| create_badge_icon(&label, size));
+            if icon.is_null() {
+                self.cache.remove(&key);
+                return;
+            }
+            icon
+        } else {
+            null_mut()
+        };
+        let desc = wide(&format!("{total_unread} 条未读消息"));
+        if tb
+            .SetOverlayIcon(
+                whwnd,
+                windows::Win32::UI::WindowsAndMessaging::HICON(icon),
+                if icon.is_null() {
+                    windows::core::PCWSTR::null()
+                } else {
+                    windows::core::PCWSTR(desc.as_ptr())
+                },
+            )
+            .is_ok()
+        {
+            self.shown = total_unread;
+            self.shown_size = size;
+        } else {
+            self.list = None;
+        }
+    }
+}
+
+impl Drop for TaskbarBadge {
+    fn drop(&mut self) {
+        for icon in self.cache.values().copied() {
+            if !icon.is_null() {
+                unsafe {
+                    DestroyIcon(icon);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn class(w: HWND) -> String {
+    let mut name = [0u16; 128];
+    let len = GetClassNameW(w, name.as_mut_ptr(), name.len() as i32);
+    String::from_utf16_lossy(&name[..len as usize])
+}
+
+pub unsafe fn tray_owner(clients: &[Client], w: HWND) -> Option<usize> {
+    let name = class(w);
+    let kind = if name == "Electron_NotifyIconHostWindow" {
+        Kind::Qq
+    } else if name.ends_with("TrayIconMessageWindowClass") {
+        Kind::WeChat
+    } else {
+        return None;
+    };
+    let thread = GetWindowThreadProcessId(w, null_mut());
+    let mut matches = clients.iter().enumerate().filter(|(_, c)| {
+        c.kind == kind && GetWindowThreadProcessId(c.hwnd, null_mut()) == thread && c.valid()
+    });
+    // 同线程还有独立 QQ 时也不能将公共托盘信号分配给已接入的账号。
+    let (i, c) = matches.next()?;
+    (c.embedded.is_some() && matches.next().is_none()).then_some(i)
+}
+
+// 解析形如 "{F915B2DC-3F33-4112-8006-438F93D7A316}" 的 Windows GUID 字符串。
+pub fn parse_guid(text: &str) -> Option<GUID> {
+    let s = text.trim().trim_start_matches('{').trim_end_matches('}');
+    let mut parts = s.split('-');
+    let p1 = parts.next()?;
+    let p2 = parts.next()?;
+    let p3 = parts.next()?;
+    let p4 = parts.next()?;
+    let p5 = parts.next()?;
+    if parts.next().is_some()
+        || p1.len() != 8
+        || p2.len() != 4
+        || p3.len() != 4
+        || p4.len() != 4
+        || p5.len() != 12
+    {
+        return None;
+    }
+    let data1 = u32::from_str_radix(p1, 16).ok()?;
+    let data2 = u16::from_str_radix(p2, 16).ok()?;
+    let data3 = u16::from_str_radix(p3, 16).ok()?;
+    let tail = format!("{p4}{p5}");
+    let mut data4 = [0u8; 8];
+    for i in 0..8 {
+        data4[i] = u8::from_str_radix(&tail[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(GUID {
+        data1,
+        data2,
+        data3,
+        data4,
+    })
+}
+
+unsafe fn reg_string(parent: HKEY, subkey: *const u16, value: *const u16) -> Option<String> {
+    let mut buf = [0u16; 512];
+    let mut bytes = size_of_val(&buf) as u32;
+    if RegGetValueW(
+        parent,
+        subkey,
+        value,
+        RRF_RT_REG_SZ,
+        null_mut(),
+        buf.as_mut_ptr().cast(),
+        &mut bytes,
+    ) != 0
+    {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+// 分开读取微信的 IconGuid 和 QQ 的 UID，不能按托盘排列顺序混用。
+unsafe fn tray_ids() -> (Vec<GUID>, Vec<u32>) {
+    let mut root: HKEY = null_mut();
+    if RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        w!("Control Panel\\NotifyIconSettings"),
+        0,
+        KEY_READ,
+        &mut root,
+    ) != 0
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut qq = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut name = [0u16; 128];
+        let mut name_len = name.len() as u32;
+        if RegEnumKeyExW(
+            root,
+            index,
+            name.as_mut_ptr(),
+            &mut name_len,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        ) != 0
+        {
+            break;
+        }
+        index += 1;
+        let Some(exe) = reg_string(root, name.as_ptr(), w!("ExecutablePath")) else {
+            continue;
+        };
+        if Kind::Qq.matches_path(Path::new(&exe)) {
+            let mut uid = 0u32;
+            if RegGetValueW(
+                root,
+                name.as_ptr(),
+                w!("UID"),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&mut uid as *mut u32).cast(),
+                &mut 4,
+            ) == 0
+                && !qq.contains(&uid)
+            {
+                qq.push(uid);
+            }
+        }
+        if !Kind::WeChat.matches_path(Path::new(&exe)) {
+            continue;
+        }
+        if let Some(guid) =
+            reg_string(root, name.as_ptr(), w!("IconGuid")).and_then(|s| parse_guid(&s))
+        {
+            if !out.iter().any(|g: &GUID| {
+                g.data1 == guid.data1
+                    && g.data2 == guid.data2
+                    && g.data3 == guid.data3
+                    && g.data4 == guid.data4
+            }) {
+                out.push(guid);
+            }
+        }
+    }
+    RegCloseKey(root);
+    (out, qq)
+}
+
+// QQ 的图标属于 Electron 托盘窗口。线程或图标不唯一时只依赖窗口自己的角标。
+unsafe fn qq_tray_rect(c: &Client, clients: &[Client], uids: &[u32]) -> Option<RECT> {
+    unsafe extern "system" fn visit(w: HWND, data: LPARAM) -> i32 {
+        if class(w) == "Electron_NotifyIconHostWindow" {
+            (*(data as *mut Vec<HWND>)).push(w);
+        }
+        1
+    }
+    let mut owners: Vec<HWND> = Vec::new();
+    let thread = GetWindowThreadProcessId(c.hwnd, null_mut());
+    EnumThreadWindows(thread, Some(visit), &mut owners as *mut _ as _);
+    let [owner] = owners.as_slice() else {
+        return None;
+    };
+    if clients[tray_owner(clients, *owner)?].number != c.number {
+        return None;
+    }
+    let mut found = None;
+    for &uid in uids {
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as _,
+            hWnd: *owner,
+            uID: uid,
+            ..Default::default()
+        };
+        let mut rect = RECT::default();
+        if Shell_NotifyIconGetRect(&id, &mut rect) == 0
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(rect);
+        }
+    }
+    found
+}
+
+// 查询微信主窗口所在线程或进程的 Qt 托盘图标矩形（uID 路径）。
+unsafe fn tray_rect_for_window(w: HWND) -> Option<RECT> {
+    let mut pid = 0u32;
+    let thread = GetWindowThreadProcessId(w, &mut pid);
+    if thread == 0 {
+        return None;
+    }
+    if let Some(r) = tray_rect_for_thread(thread) {
+        return Some(r);
+    }
+    unsafe extern "system" fn visit_proc(hwnd: HWND, data: LPARAM) -> i32 {
+        let (target_pid, result) = &mut *(data as *mut (u32, Option<RECT>));
+        let mut wpid = 0;
+        GetWindowThreadProcessId(hwnd, &mut wpid);
+        if wpid != *target_pid || !class(hwnd).ends_with("TrayIconMessageWindowClass") {
+            return 1;
+        }
+        for uid in [0u32, 1] {
+            let id = NOTIFYICONIDENTIFIER {
+                cbSize: size_of::<NOTIFYICONIDENTIFIER>() as _,
+                hWnd: hwnd,
+                uID: uid,
+                ..Default::default()
+            };
+            let mut rect = RECT::default();
+            if Shell_NotifyIconGetRect(&id, &mut rect) == 0
+                && rect.right > rect.left
+                && rect.bottom > rect.top
+            {
+                *result = Some(rect);
+                return 0;
+            }
+        }
+        1
+    }
+    let mut found = (pid, None);
+    EnumWindows(
+        Some(visit_proc),
+        &mut found as *mut (u32, Option<RECT>) as _,
+    );
+    found.1
+}
+
+unsafe fn tray_rect_for_thread(thread: u32) -> Option<RECT> {
+    unsafe extern "system" fn visit(w: HWND, data: LPARAM) -> i32 {
+        if !class(w).ends_with("TrayIconMessageWindowClass") {
+            return 1;
+        }
+        let result = &mut *(data as *mut Option<RECT>);
+        for uid in [0u32, 1] {
+            let id = NOTIFYICONIDENTIFIER {
+                cbSize: size_of::<NOTIFYICONIDENTIFIER>() as _,
+                hWnd: w,
+                uID: uid,
+                ..Default::default()
+            };
+            let mut rect = RECT::default();
+            if Shell_NotifyIconGetRect(&id, &mut rect) == 0
+                && rect.right > rect.left
+                && rect.bottom > rect.top
+            {
+                *result = Some(rect);
+                return 0;
+            }
+        }
+        1
+    }
+    let mut found = None;
+    EnumThreadWindows(thread, Some(visit), &mut found as *mut Option<RECT> as _);
+    found
+}
+
+fn same_rect(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+// 统一解析所有已嵌入微信的可见托盘矩形：先精确绑定 uID 图标，再按活 IconGuid 补齐多开微信。
+unsafe fn wechat_tray_rects(clients: &[Client], guids: &[GUID]) -> Vec<(usize, RECT)> {
+    let mut assigned = Vec::new();
+    let mut unmatched = Vec::new();
+    for c in clients
+        .iter()
+        .filter(|c| c.kind == Kind::WeChat && c.embedded.is_some() && c.valid())
+    {
+        if let Some(rect) = tray_rect_for_window(c.hwnd) {
+            assigned.push((c.number, rect));
+        } else {
+            unmatched.push(c.number);
+        }
+    }
+    if unmatched.is_empty() || guids.is_empty() {
+        return assigned;
+    }
+    let mut guid_rects = Vec::new();
+    for &guid in guids {
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as _,
+            hWnd: null_mut(),
+            uID: 0,
+            guidItem: guid,
+        };
+        let mut rect = RECT::default();
+        if Shell_NotifyIconGetRect(&id, &mut rect) == 0
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+            && (rect.right - rect.left) <= 96
+            && (rect.bottom - rect.top) <= 96
+            && !assigned.iter().any(|&(_, r)| same_rect(r, rect))
+            && !guid_rects.iter().any(|&r| same_rect(r, rect))
+        {
+            guid_rects.push(rect);
+        }
+    }
+    guid_rects.sort_by_key(|r| (r.left, r.top));
+    for (num, rect) in unmatched.into_iter().zip(guid_rects) {
+        assigned.push((num, rect));
+    }
+    assigned
+}
+
+#[cfg(test)]
+unsafe fn icon_at(w: HWND, point: POINT) -> Option<RECT> {
+    tray_rect_for_window(w).filter(|rect| PtInRect(rect, point) != 0)
+}
+
+unsafe fn is_taskbar_surface(point: POINT) -> bool {
+    let shell = GetAncestor(WindowFromPoint(point), GA_ROOT);
+    matches!(
+        class(shell).as_str(),
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
+}
+
+// Windows 11 在折叠区关闭时，会把隐藏图标的位置统一报成通知区入口。
+fn overflow_slot(icon: RECT, tray: RECT, rtl: bool) -> bool {
+    if rtl {
+        (tray.right - icon.right).abs() <= 2
+    } else {
+        (icon.left - tray.left).abs() <= 2
+    }
+}
+
+unsafe fn is_overflow_button(rect: RECT) -> bool {
+    let point = POINT {
+        x: (rect.left + rect.right) / 2,
+        y: (rect.top + rect.bottom) / 2,
+    };
+    let window = WindowFromPoint(point);
+    let root = GetAncestor(window, GA_ROOT);
+    if !matches!(
+        class(root).as_str(),
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return false;
+    }
+    let tray = FindWindowExW(root, null_mut(), w!("TrayNotifyWnd"), null());
+    if tray.is_null() {
+        return false;
+    }
+    let mut bounds = RECT::default();
+    GetWindowRect(tray, &mut bounds) != 0
+        && overflow_slot(
+            rect,
+            bounds,
+            GetWindowLongW(tray, GWL_EXSTYLE) as u32 & WS_EX_LAYOUTRTL != 0,
+        )
+}
+
+// QQ 通知图标颜色不固定。与上下边缘背景比较，折算成 20×20 的前景面积。
+fn qq_ink(pixels: &[u32], width: usize) -> usize {
+    let mut bg = [0usize; 3];
+    for p in pixels[..width]
+        .iter()
+        .chain(&pixels[pixels.len() - width..])
+    {
+        for (v, channel) in bg.iter_mut().zip(p.to_le_bytes()) {
+            *v += channel as usize;
+        }
+    }
+    let bg = bg.map(|v| (v / (2 * width)) as u8);
+    pixels
+        .iter()
+        .filter(|p| {
+            p.to_le_bytes()
+                .into_iter()
+                .zip(bg)
+                .any(|(a, b)| a.abs_diff(b) > 45)
+        })
+        .count()
+        * 400
+        / pixels.len()
+}
+
+unsafe fn tray_pixels(mut rect: RECT, kind: Kind) -> Option<usize> {
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    if w <= 0 || h <= 0 || w > 96 || h > 96 {
+        return None;
+    }
+    let center = POINT {
+        x: (rect.left + rect.right) / 2,
+        y: (rect.top + rect.bottom) / 2,
+    };
+    if !is_taskbar_surface(center) || is_overflow_button(rect) {
+        return None;
+    }
+    if kind == Kind::Qq {
+        let side = w.min(h) * 5 / 8;
+        if side < 10 {
+            return None;
+        }
+        rect.left = center.x - side / 2;
+        rect.top = center.y - side / 2;
+        rect.right = rect.left + side;
+        rect.bottom = rect.top + side;
+    }
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    let screen = GetDC(null_mut());
+    if screen.is_null() {
+        return None;
+    }
+    let mem = CreateCompatibleDC(screen);
+    if mem.is_null() {
+        ReleaseDC(null_mut(), screen);
+        return None;
+    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as _,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ptr = null_mut();
+    let bmp = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+    let mut result = None;
+    if !bmp.is_null() {
+        let old = SelectObject(mem, bmp);
+        if BitBlt(mem, 0, 0, w, h, screen, rect.left, rect.top, SRCCOPY) != 0 {
+            GdiFlush();
+            let pixels = std::slice::from_raw_parts(ptr.cast::<u32>(), (w * h) as usize);
+            result = Some(match kind {
+                Kind::Qq => qq_ink(pixels, w as usize),
+                Kind::WeChat => pixels
+                    .iter()
+                    .filter(|p| {
+                        let [b, g, r, _] = p.to_le_bytes();
+                        g > 130 && g.saturating_sub(r) > 30 && g.saturating_sub(b) > 30
+                    })
+                    .count(),
+            });
+        }
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+    }
+    DeleteDC(mem);
+    ReleaseDC(null_mut(), screen);
+    result
+}
+
+#[derive(Default)]
+struct FlashState {
+    number: usize,
+    peak_ink: usize,
+    last_visible: Option<Instant>,
+    last_blank: Option<Instant>,
+    ack_until: Option<Instant>,
+    flashing: bool,
+}
+
+impl FlashState {
+    fn feed(&mut self, ink: usize, now: Instant) -> Option<bool> {
+        if ink >= 16 {
+            self.peak_ink = self.peak_ink.max(ink);
+        }
+        let is_visible = ink >= (self.peak_ink / 2).max(16);
+        let is_blank = (self.peak_ink >= 20
+            && ink * 4 <= self.peak_ink
+            && self.peak_ink.saturating_sub(ink) >= 20)
+            || (self.peak_ink < 20 && ink <= 2);
+        if is_visible {
+            self.last_visible = Some(now);
+        }
+        if self.ack_until.is_some_and(|until| now < until) {
+            return None;
+        }
+        if is_blank {
+            self.last_blank = Some(now);
+        }
+        let seen_icon = self
+            .last_visible
+            .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(3200));
+        let seen_blank = self
+            .last_blank
+            .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(3200));
+        let active = seen_icon && seen_blank;
+        if self.flashing != active {
+            self.flashing = active;
+            Some(active)
+        } else {
+            None
+        }
+    }
+    fn acknowledge(&mut self, now: Instant) {
+        self.flashing = false;
+        self.last_blank = None;
+        self.ack_until = Some(now + Duration::from_millis(1200));
+    }
+}
+
+#[derive(Default)]
+pub struct TrayFlash {
+    states: Vec<FlashState>,
+    guids: Vec<GUID>,
+    qq_uids: Vec<u32>,
+    guids_at: Option<Instant>,
+}
+
+impl TrayFlash {
+    pub fn acknowledge(&mut self, number: usize) {
+        let now = Instant::now();
+        if let Some(entry) = self.states.iter_mut().find(|s| s.number == number) {
+            entry.acknowledge(now);
+        }
+    }
+    pub fn forget(&mut self, number: usize) {
+        self.states.retain(|s| s.number != number);
+    }
+    pub unsafe fn refresh_ids(&mut self) {
+        (self.guids, self.qq_uids) = tray_ids();
+        self.guids_at = Some(Instant::now());
+    }
+    // 闪烁检测和原生点击共用图标归属，避免把同线程 QQ 误配到某个账号。
+    unsafe fn rects(&mut self, clients: &[Client]) -> Vec<(usize, RECT)> {
+        if self
+            .guids_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+        {
+            self.refresh_ids();
+        }
+        let mut rects = wechat_tray_rects(clients, &self.guids);
+        for c in clients
+            .iter()
+            .filter(|c| c.kind == Kind::Qq && c.embedded.is_some() && c.valid())
+        {
+            if let Some(r) = qq_tray_rect(c, clients, &self.qq_uids) {
+                rects.push((c.number, r));
+            }
+        }
+        rects
+    }
+    pub unsafe fn poll(&mut self, clients: &[Client]) -> Vec<(usize, bool)> {
+        let now = Instant::now();
+        self.states.retain(|s| {
+            clients
+                .iter()
+                .any(|c| c.number == s.number && c.embedded.is_some())
+        });
+        let rects = self.rects(clients);
+        let mut updates = Vec::new();
+        for c in clients
+            .iter()
+            .filter(|c| c.kind == Kind::Qq && c.embedded.is_some() && c.valid())
+        {
+            if !rects.iter().any(|&(number, _)| number == c.number) {
+                self.states.retain(|s| s.number != c.number);
+                if c.tray_flash {
+                    updates.push((c.number, false));
+                }
+            }
+        }
+        let mut cursor = POINT::default();
+        let has_cursor = GetCursorPos(&mut cursor) != 0;
+        for (number, rect) in rects {
+            // 鼠标停在图标上时系统提示或悬停底色可能遮挡，跳过本帧采样避免误判。
+            if has_cursor && PtInRect(&rect, cursor) != 0 {
+                continue;
+            }
+            let Some(c) = clients.iter().find(|c| c.number == number) else {
+                continue;
+            };
+            let Some(ink) = tray_pixels(rect, c.kind) else {
+                continue;
+            };
+            let entry = if let Some(pos) = self.states.iter().position(|s| s.number == number) {
+                &mut self.states[pos]
+            } else {
+                self.states.push(FlashState {
+                    number,
+                    ..Default::default()
+                });
+                self.states.last_mut().unwrap()
+            };
+            if let Some(active) = entry.feed(ink, now) {
+                updates.push((number, active));
+            }
+        }
+        updates
+    }
+}
+
+#[derive(Default)]
+pub struct NativeClick {
+    down: bool,
+    target: Option<(usize, RECT)>,
+}
+impl NativeClick {
+    pub fn forget(&mut self, number: usize) {
+        if self.target.is_some_and(|(n, _)| n == number) {
+            self.target = None;
+        }
+    }
+    // 不拦截原生点击。只有指针位于系统托盘时检查主鼠标键。
+    pub unsafe fn poll(&mut self, clients: &[Client], tray: &mut TrayFlash) -> Option<usize> {
+        let mut point = POINT::default();
+        if GetCursorPos(&mut point) == 0 {
+            return None;
+        }
+        if self.target.is_none() {
+            let shell = GetAncestor(WindowFromPoint(point), GA_ROOT);
+            if !matches!(
+                class(shell).as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
+            ) {
+                *self = Self::default();
+                return None;
+            }
+        }
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        // 低位的“曾经按过”不带原始按下坐标，不能用于定位图标。
+        let down = GetAsyncKeyState(button as i32) < 0;
+        if self.down == down {
+            return None;
+        }
+        self.down = down;
+        if down {
+            self.target = None;
+            let mut found = None;
+            for (number, rect) in tray.rects(clients) {
+                if PtInRect(&rect, point) != 0 && !is_overflow_button(rect) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((number, rect));
+                }
+            }
+            self.target = found;
+            return None;
+        }
+        let (number, rect) = self.target.take()?;
+        if PtInRect(&rect, point) == 0 || is_overflow_button(rect) {
+            return None;
+        }
+        clients
+            .iter()
+            .position(|c| c.number == number && c.embedded.is_some() && c.valid())
+    }
+}
+
+#[test]
+fn hidden_icons_share_the_overflow_button() {
+    let tray = RECT {
+        left: 2134,
+        top: 1392,
+        right: 2560,
+        bottom: 1440,
+    };
+    let arrow = RECT {
+        right: 2166,
+        ..tray
+    };
+    let icon = RECT {
+        left: 2230,
+        right: 2262,
+        ..tray
+    };
+    assert!(overflow_slot(arrow, tray, false));
+    assert!(!overflow_slot(icon, tray, false));
+    assert!(overflow_slot(RECT { left: 2528, ..tray }, tray, true));
+    assert!(!overflow_slot(icon, tray, true));
+}
+
+#[test]
+fn blank_icon_preserves_alpha_transparency() {
+    unsafe {
+        let base = LoadIconW(null_mut(), IDI_APPLICATION);
+        let blank = blank_icon(base);
+        assert!(!blank.is_null());
+        let dc = CreateCompatibleDC(null_mut());
+        let dib = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as _,
+                biWidth: 32,
+                biHeight: -32,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ptr = null_mut();
+        let surf = CreateDIBSection(dc, &dib, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+        let old = SelectObject(dc, surf);
+        let pixels = std::slice::from_raw_parts_mut(ptr.cast::<u32>(), 32 * 32);
+        pixels.fill(0xff10aa50);
+        assert_ne!(DrawIconEx(dc, 0, 0, blank, 32, 32, 0, null_mut(), 3), 0);
+        let changed = pixels.iter().filter(|&&p| p != 0xff10aa50).count();
+        assert!(
+            changed <= 1,
+            "blank icon was not transparent: changed={changed}"
+        );
+        SelectObject(dc, old);
+        DeleteObject(surf);
+        DeleteDC(dc);
+        DestroyIcon(blank);
+    }
+}
+
+#[test]
+fn badge_icon_rendering_and_overlay_api() {
+    assert_eq!(badge_label(0), None);
+    assert_eq!(badge_label(1).as_deref(), Some("1"));
+    assert_eq!(badge_label(9).as_deref(), Some("9"));
+    assert_eq!(badge_label(10).as_deref(), Some("9+"));
+    assert_eq!(badge_label(99).as_deref(), Some("9+"));
+    unsafe {
+        for label in ["1", "5", "9+"] {
+            let icon = create_badge_icon(label, 32);
+            assert!(!icon.is_null());
+            let dc = CreateCompatibleDC(null_mut());
+            let dib = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as _,
+                    biWidth: 32,
+                    biHeight: -32,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut ptr = null_mut();
+            let surf = CreateDIBSection(dc, &dib, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+            let old = SelectObject(dc, surf);
+            let pixels = std::slice::from_raw_parts_mut(ptr.cast::<u32>(), 32 * 32);
+            pixels.fill(0xff102030);
+            assert_ne!(DrawIconEx(dc, 0, 0, icon, 32, 32, 0, null_mut(), 3), 0);
+            // 四个角保持透明底色，中间存在红色圆盘与白色数字像素。
+            assert_eq!(pixels[0] & 0xffffff, 0x102030);
+            assert_eq!(pixels[31] & 0xffffff, 0x102030);
+            let mut red = 0usize;
+            let mut white = 0usize;
+            for &p in pixels.iter() {
+                let [b, g, r, _] = p.to_le_bytes();
+                if r > 220 && g < 90 && b < 80 {
+                    red += 1;
+                }
+                if r > 235 && g > 235 && b > 235 {
+                    white += 1;
+                }
+            }
+            assert!(red > 300, "badge '{label}' missing red disc ({red})");
+            assert!(white > 30, "badge '{label}' missing white glyph ({white})");
+            SelectObject(dc, old);
+            DeleteObject(surf);
+            DeleteDC(dc);
+            DestroyIcon(icon);
+        }
+        // 验证 ITaskbarList3 COM 初始化与安全设置/清除。
+        let w = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!w.is_null());
+        let mut tb = TaskbarBadge::new();
+        tb.sync(w, 3);
+        assert_eq!(tb.shown, 3, "Windows did not accept the overlay");
+        tb.sync(w, 12);
+        assert_eq!(tb.shown, 12);
+        tb.sync(w, 0);
+        assert_eq!(tb.shown, 0);
+        // 在测试容器下面模拟客户端重新注册按钮，不操作任何真实应用的任务栏按钮。
+        let child = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            null(),
+            WS_CHILD,
+            0,
+            0,
+            1,
+            1,
+            w,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!child.is_null());
+        tb.set_tab(child, true);
+        let added = tb.list.is_some();
+        tb.set_tab(child, false);
+        DestroyWindow(w);
+        assert!(
+            added && tb.list.is_some(),
+            "taskbar rejected AddTab or DeleteTab"
+        );
+    }
+}
+
+#[test]
+fn guid_parser_handles_notify_icon_settings_format() {
+    let g = parse_guid("{F915B2DC-3F33-4112-8006-438F93D7A316}").unwrap();
+    assert_eq!(g.data1, 0xF915_B2DC);
+    assert_eq!(g.data2, 0x3F33);
+    assert_eq!(g.data3, 0x4112);
+    assert_eq!(g.data4, [0x80, 0x06, 0x43, 0x8F, 0x93, 0xD7, 0xA3, 0x16]);
+    assert!(parse_guid("not-a-guid").is_none());
+}
+
+#[test]
+fn qq_tray_contrast_and_blink() {
+    for bg in [0x222324, 0xf4f3f5] {
+        let mut pixels = vec![bg; 400];
+        let blank = qq_ink(&pixels, 20);
+        assert_eq!(blank, 0);
+        for row in 3..17 {
+            pixels[row * 20 + 4..row * 20 + 16].fill(0xf74c30);
+        }
+        let icon = qq_ink(&pixels, 20);
+        assert_eq!(icon, 168);
+        let mut state = FlashState::default();
+        let t = Instant::now();
+        assert_eq!(state.feed(icon, t), None);
+        assert_eq!(state.feed(icon, t + Duration::from_secs(1)), None);
+        assert_eq!(
+            state.feed(blank, t + Duration::from_millis(1250)),
+            Some(true)
+        );
+        assert_eq!(state.feed(icon, t + Duration::from_millis(1500)), None);
+        assert_eq!(state.feed(icon, t + Duration::from_secs(5)), Some(false));
+    }
+}
+
+#[test]
+fn tray_flash_peak_and_retrigger() {
+    let t0 = Instant::now();
+    let mut s = FlashState::default();
+    assert_eq!(s.feed(180, t0), None);
+    assert_eq!(s.feed(175, t0 + Duration::from_millis(150)), None);
+    assert_eq!(s.feed(12, t0 + Duration::from_millis(300)), Some(true));
+    s.acknowledge(t0 + Duration::from_millis(400));
+    assert_eq!(s.feed(10, t0 + Duration::from_millis(800)), None);
+    let t2 = t0 + Duration::from_millis(1800);
+    assert_eq!(s.feed(180, t2), None);
+    assert_eq!(s.feed(8, t2 + Duration::from_millis(150)), Some(true));
+    assert_eq!(s.feed(180, t2 + Duration::from_millis(3500)), Some(false));
+}
+
+#[test]
+fn qt_tray_rectangle() {
+    use windows_sys::Win32::UI::Shell::*;
+    unsafe {
+        let class = w!("FocusWindowTestTrayIconMessageWindowClass");
+        let module = GetModuleHandleW(null());
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: module,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&wc), 0);
+        let owner = CreateWindowExW(
+            0,
+            class,
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            module,
+            null(),
+        );
+        assert!(!owner.is_null());
+        let data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as _,
+            hWnd: owner,
+            uID: 0,
+            uFlags: NIF_ICON,
+            hIcon: LoadIconW(module, 101 as _),
+            ..Default::default()
+        };
+        assert_ne!(Shell_NotifyIconW(NIM_ADD, &data), 0);
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as _,
+            hWnd: owner,
+            uID: 0,
+            ..Default::default()
+        };
+        let mut rect = RECT::default();
+        let status = Shell_NotifyIconGetRect(&id, &mut rect);
+        let inside = icon_at(
+            owner,
+            POINT {
+                x: (rect.left + rect.right) / 2,
+                y: (rect.top + rect.bottom) / 2,
+            },
+        );
+        let outside = icon_at(
+            owner,
+            POINT {
+                x: rect.right + 2,
+                y: rect.bottom + 2,
+            },
+        );
+        Shell_NotifyIconW(NIM_DELETE, &data);
+        DestroyWindow(owner);
+        UnregisterClassW(class, module);
+        assert!(outside.is_none());
+        assert_eq!(inside.is_some(), status == 0);
+        println!(
+            "Qt tray rectangle visible={}, matched={}",
+            status == 0,
+            inside.is_some()
+        );
+    }
+}
