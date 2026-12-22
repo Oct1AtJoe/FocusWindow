@@ -113,7 +113,7 @@ struct App {
     taskbar: u32,
     taskbar_btn: u32,
     sampler: std::sync::mpsc::SyncSender<badge::Request>,
-    account_tx: std::sync::mpsc::SyncSender<client::AccountRequest>,
+    account_tx: std::sync::mpsc::SyncSender<client::UiaRequest>,
     account_rx: std::sync::mpsc::Receiver<(usize, String)>,
     control_guard: Option<std::time::Instant>,
     resizing: bool,
@@ -520,7 +520,7 @@ impl App {
         for c in &mut self.clients {
             if c.account.is_none() && c.account_probes < 8 {
                 c.account_probes += 1;
-                let _ = self.account_tx.try_send(client::AccountRequest {
+                let _ = self.account_tx.try_send(client::UiaRequest::ProbeAccount {
                     hwnd: c.hwnd as usize,
                     pid: c.pid,
                     kind: c.kind,
@@ -743,6 +743,25 @@ impl App {
             self.show(Some(i));
         }
     }
+    unsafe fn focus_unread(&self, i: usize) {
+        if let Some(c) = self.clients.get(i).filter(|c| c.valid()) {
+            if let Some(e) = &c.embedded {
+                let _ = self.account_tx.try_send(client::UiaRequest::FocusUnread {
+                    hwnd: c.hwnd as usize,
+                    pid: c.pid,
+                    kind: c.kind,
+                    pane: e.pane as usize,
+                });
+            }
+        }
+    }
+    unsafe fn open_from_tray(&mut self) {
+        let target = self.pending();
+        self.show(target);
+        if let Some(i) = target {
+            self.focus_unread(i);
+        }
+    }
     unsafe fn show(&mut self, target: Option<usize>) {
         KillTimer(self.host, notify::RESTORE);
         if let Some(i) = target {
@@ -902,7 +921,7 @@ impl App {
                     self.layout();
                 }
             }
-            desktop::OPEN => self.show(self.pending()),
+            desktop::OPEN => self.open_from_tray(),
             desktop::EXIT => {
                 self.save_window_rect();
                 if self.release() {
@@ -958,8 +977,12 @@ impl App {
             }
             WM_TIMER if wp == notify::TRAY_INPUT => {
                 if let Some(i) = self.native_click.poll(&self.clients, &mut self.tray_flash) {
+                    let had_pending = self.clients[i].pending.is_some();
                     self.clients[i].hide_qq_tab(&mut self.taskbar_badge, true);
                     self.show(Some(i));
+                    if had_pending {
+                        self.focus_unread(i);
+                    }
                 }
             }
             WM_TIMER if wp == notify::TRAY_FLASH => {
@@ -986,6 +1009,7 @@ impl App {
                 if IsWindowVisible(w) != 0 && IsIconic(w) == 0 {
                     if let Some(i) = self.pending() {
                         self.select(i, true);
+                        self.focus_unread(i);
                     }
                 }
             }
@@ -1087,7 +1111,7 @@ impl App {
                 self.release();
             }
             desktop::TRAY => match lp as u32 {
-                WM_LBUTTONUP => self.show(self.pending()),
+                WM_LBUTTONUP => self.open_from_tray(),
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     desktop::menu(w, self.settings.theme, self.dark, None)
                 }

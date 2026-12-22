@@ -34,6 +34,93 @@ const MOCK_NC_FRAME: u32 = WM_APP + 6;
 const MOCK_ACTIVE_STATE: u32 = WM_APP + 7;
 const MOCK_SUB_RENDER: u32 = WM_APP + 8;
 const MOCK_ACCOUNT: u32 = WM_APP + 9;
+const MOCK_SESSIONS: u32 = WM_APP + 10;
+const MOCK_LAST_SESSION: u32 = WM_APP + 11;
+
+unsafe extern "system" fn mock_list_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    if m == WM_COMMAND {
+        let id = wp & 0xffff;
+        let parent = GetParent(w);
+        if !parent.is_null() && id != 0 {
+            SetPropW(parent, w!("MOW_SESSION"), id as HANDLE);
+        }
+        return 0;
+    }
+    DefWindowProcW(w, m, wp, lp)
+}
+
+unsafe extern "system" fn mock_wx_cell_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    // 模拟真实微信 4.x Qt ChatSessionCell：不暴露按钮 Invoke，只靠父窗口接收客户区坐标点击，并在头像右上角绘制红点或红数字角标。
+    if matches!(m, WM_PAINT | WM_PRINTCLIENT | WM_PRINT) {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = if m == WM_PAINT {
+            BeginPaint(w, &mut ps)
+        } else {
+            wp as HDC
+        };
+        let mut r = RECT::default();
+        GetClientRect(w, &mut r);
+        let bg = CreateSolidBrush(0x00242020);
+        FillRect(dc, &r, bg);
+        DeleteObject(bg);
+        let mode = GetWindowLongPtrW(w, GWLP_USERDATA);
+        if mode == 1 {
+            // 8x8 服务号/免打扰纯小红点（不应被识别为普通数字未读）
+            let red = CreateSolidBrush(0x005151fa);
+            FillRect(
+                dc,
+                &RECT {
+                    left: 44,
+                    top: 10,
+                    right: 52,
+                    bottom: 18,
+                },
+                red,
+            );
+            DeleteObject(red);
+        } else if mode == 2 {
+            // 15x15 普通未读红底白字「1」角标（对应真实微信 4.x (48,14) 位置）
+            let red = CreateSolidBrush(0x005151fa);
+            let white = CreateSolidBrush(0x00ffffff);
+            FillRect(
+                dc,
+                &RECT {
+                    left: 40,
+                    top: 6,
+                    right: 56,
+                    bottom: 22,
+                },
+                red,
+            );
+            FillRect(
+                dc,
+                &RECT {
+                    left: 47,
+                    top: 9,
+                    right: 50,
+                    bottom: 19,
+                },
+                white,
+            );
+            DeleteObject(red);
+            DeleteObject(white);
+        }
+        if m == WM_PAINT {
+            EndPaint(w, &ps);
+        }
+        return 0;
+    }
+    DefWindowProcW(w, m, wp, lp)
+}
+
+unsafe fn register_button_superclass(inst: HINSTANCE, name: *const u16) {
+    let mut wc = WNDCLASSW::default();
+    if GetClassInfoW(null_mut(), w!("BUTTON"), &mut wc) != 0 {
+        wc.hInstance = inst;
+        wc.lpszClassName = name;
+        RegisterClassW(&wc);
+    }
+}
 
 unsafe fn paint_mock_badge(w: HWND, dc: HDC, has_dot: bool) {
     let mut r = RECT::default();
@@ -100,6 +187,27 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             DefWindowProcW(w, m, wp, lp)
         }
         MOCK_ACTIVE_STATE => GetPropW(w, w!("MOW_ACT")) as isize,
+        WM_LBUTTONUP => {
+            // 模拟真实微信 4.x 主窗接收客户区坐标点击切换会话（验证 post_client_click 路径）。
+            if GetPropW(w, w!("MOW_WX_CLICK")) as usize != 0 {
+                let x = (lp & 0xffff) as i16 as i32;
+                let y = ((lp >> 16) & 0xffff) as i16 as i32;
+                if (68..308).contains(&x) && (80..340).contains(&y) {
+                    let row = (y - 80) / 65;
+                    let id = match row {
+                        0 => 101usize,
+                        1 => 104usize,
+                        2 => 102usize,
+                        3 => 103usize,
+                        _ => 0,
+                    };
+                    if id != 0 {
+                        SetPropW(w, w!("MOW_SESSION"), id as HANDLE);
+                    }
+                }
+            }
+            DefWindowProcW(w, m, wp, lp)
+        }
         WM_NCCALCSIZE if wp != 0 && !GetPropW(w, w!("MOW_NC")).is_null() => {
             let params = &mut *(lp as *mut NCCALCSIZE_PARAMS);
             params.rgrc[0].left += 8;
@@ -173,6 +281,59 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 return 0;
             }
             paint_mock_badge(w, dc, GetWindowLongPtrW(w, GWLP_USERDATA) != 0);
+            if GetPropW(w, w!("MOW_WX_CLICK")) as usize != 0 {
+                // 按与真实微信 4.x 会话列表相同的客户区坐标绘制：第 0/1 行 8x8 纯小红点，第 2 行 16x16 红底白字「1」。
+                let bg = CreateSolidBrush(0x00242020);
+                let red = CreateSolidBrush(0x005151fa);
+                let white = CreateSolidBrush(0x00ffffff);
+                FillRect(
+                    dc,
+                    &RECT {
+                        left: 68,
+                        top: 80,
+                        right: 308,
+                        bottom: 340,
+                    },
+                    bg,
+                );
+                for row in [0i32, 1] {
+                    let y = 80 + row * 65;
+                    FillRect(
+                        dc,
+                        &RECT {
+                            left: 68 + 44,
+                            top: y + 10,
+                            right: 68 + 52,
+                            bottom: y + 18,
+                        },
+                        red,
+                    );
+                }
+                let y2 = 80 + 2 * 65;
+                FillRect(
+                    dc,
+                    &RECT {
+                        left: 68 + 40,
+                        top: y2 + 6,
+                        right: 68 + 56,
+                        bottom: y2 + 22,
+                    },
+                    red,
+                );
+                FillRect(
+                    dc,
+                    &RECT {
+                        left: 68 + 47,
+                        top: y2 + 9,
+                        right: 68 + 50,
+                        bottom: y2 + 19,
+                    },
+                    white,
+                );
+                DeleteObject(bg);
+                DeleteObject(red);
+                DeleteObject(white);
+            }
             0
         }
         MOCK_ACCOUNT => {
@@ -217,6 +378,160 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 SetPropW(w, w!("MOW_ACC"), child as HANDLE);
             }
             0
+        }
+        MOCK_SESSIONS => {
+            let old = GetPropW(w, w!("MOW_LIST")) as HWND;
+            if !old.is_null() {
+                DestroyWindow(old);
+                RemovePropW(w, w!("MOW_LIST"));
+            }
+            RemovePropW(w, w!("MOW_SESSION"));
+            let inst = GetModuleHandleW(null());
+            if wp == 1 {
+                SetPropW(w, w!("MOW_WX_CLICK"), 1 as HANDLE);
+                let list_cls = w!("mmui::XTableView");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(mock_list_proc),
+                    hInstance: inst,
+                    lpszClassName: list_cls,
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+                let cell_cls = w!("mmui::ChatSessionCell");
+                let cwc = WNDCLASSW {
+                    lpfnWndProc: Some(mock_wx_cell_proc),
+                    hInstance: inst,
+                    lpszClassName: cell_cls,
+                    ..Default::default()
+                };
+                RegisterClassW(&cwc);
+                let list = CreateWindowExW(
+                    0,
+                    list_cls,
+                    w!("会话"),
+                    WS_CHILD | WS_VISIBLE,
+                    68,
+                    80,
+                    240,
+                    260,
+                    w,
+                    null_mut(),
+                    inst,
+                    null(),
+                );
+                // 第 0 行：免打扰群（跳过）；第 1 行：服务号 8x8 纯小红点（跳过）；
+                // 第 2 行：普通单聊无 UIA "条未读" 文本但有头像右上角红数字角标（必须经像素兜底 + WM_LBUTTONDOWN/UP 命中 102！）；
+                // 第 3 行：普通已读。
+                for (idx, (id, text, badge_mode)) in [
+                    (101usize, "工作群\n[4条] 收到\n11:22\n消息免打扰", 1isize),
+                    (104usize, "服务号\n[3条] 账单提醒\n11:23", 1isize),
+                    (102usize, "Alice\n你好\n11:24", 2isize),
+                    (103usize, "Bob\n收到\n11:20", 0isize),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let label = utf(text);
+                    let cell = CreateWindowExW(
+                        0,
+                        cell_cls,
+                        label.as_ptr(),
+                        WS_CHILD | WS_VISIBLE,
+                        0,
+                        (idx as i32) * 65,
+                        240,
+                        60,
+                        list,
+                        id as _,
+                        inst,
+                        null(),
+                    );
+                    SetWindowLongPtrW(cell, GWLP_USERDATA, badge_mode);
+                }
+                SetPropW(w, w!("MOW_LIST"), list as HANDLE);
+            } else if wp == 2 {
+                let list_cls = w!("recent-contact-list");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(mock_list_proc),
+                    hInstance: inst,
+                    lpszClassName: list_cls,
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+                let list = CreateWindowExW(
+                    0,
+                    list_cls,
+                    w!("会话列表"),
+                    WS_CHILD | WS_VISIBLE,
+                    56,
+                    92,
+                    250,
+                    260,
+                    w,
+                    null_mut(),
+                    inst,
+                    null(),
+                );
+                register_button_superclass(inst, w!("recent-contact-item"));
+                for cls in [w!("q-badge__grey"), w!("q-badge__red")] {
+                    let bwc = WNDCLASSW {
+                        lpfnWndProc: Some(DefWindowProcW),
+                        hInstance: inst,
+                        lpszClassName: cls,
+                        ..Default::default()
+                    };
+                    RegisterClassW(&bwc);
+                }
+                for (idx, (id, badge_cls, badge_text)) in [
+                    (201usize, Some(w!("q-badge__grey")), Some("1条未读")),
+                    (202usize, Some(w!("q-badge__red")), Some("2条未读")),
+                    (203usize, None, None),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let item = CreateWindowExW(
+                        0,
+                        w!("recent-contact-item"),
+                        w!(""),
+                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as u32,
+                        0,
+                        (idx as i32) * 64,
+                        250,
+                        60,
+                        list,
+                        id as _,
+                        inst,
+                        null(),
+                    );
+                    if let (Some(cls), Some(text)) = (badge_cls, badge_text) {
+                        let label = utf(text);
+                        CreateWindowExW(
+                            0,
+                            cls,
+                            label.as_ptr(),
+                            WS_CHILD | WS_VISIBLE,
+                            210,
+                            30,
+                            20,
+                            16,
+                            item,
+                            null_mut(),
+                            inst,
+                            null(),
+                        );
+                    }
+                }
+                SetPropW(w, w!("MOW_LIST"), list as HANDLE);
+            }
+            0
+        }
+        MOCK_LAST_SESSION => {
+            let v = GetPropW(w, w!("MOW_SESSION")) as isize;
+            if wp != 0 {
+                RemovePropW(w, w!("MOW_SESSION"));
+            }
+            v
         }
         MOCK_SUB_RENDER => {
             // wp=1: 主窗口返回全黑且通过 MMUIRenderSubWindow 独立渲染角标（模拟真实微信 4.x 软件渲染子窗）；
@@ -1920,5 +2235,93 @@ fn account_note_and_number_reuse() {
         fs::remove_file(qq).unwrap();
         fs::remove_file(config).unwrap();
         println!("PASS: free smallest number reuse and cross-restart UIA account note memory");
+    });
+}
+
+#[test]
+fn tray_click_focuses_unread_session() {
+    test_desktop("tray-session", |exe, mock, label| unsafe {
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        send(wx, MOCK_SESSIONS, 1, 0);
+
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let qq_proc = spawn(&qq, "--exact mock_qq", label);
+        let mut qq_w = null_mut();
+        let mut qq_extra = null_mut();
+        wait_for("QQ mock ready", || {
+            qq_w = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            qq_extra = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            !qq_w.is_null() && !qq_extra.is_null()
+        });
+        ShowWindowAsync(qq_extra, SW_HIDE);
+        wait_for("QQ extra hidden", || IsWindowVisible(qq_extra) == 0);
+        send(qq_w, MOCK_SESSIONS, 2, 0);
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        let list = GetDlgItem(host, 101);
+        wait_for("two clients discovered", || {
+            send(list, LB_GETCOUNT, 0, 0) == 2
+        });
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("both attached", || {
+            GetAncestor(wx, GA_ROOT) == host && GetAncestor(qq_w, GA_ROOT) == host
+        });
+
+        // 1) 无新消息时点击托盘或手动切侧栏，不自动改当前对话。
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        send(host, WM_APP + 4, 1, 0);
+        wait_for("switched to QQ manually", || in_host(host, qq_w));
+        thread::sleep(Duration::from_millis(320));
+        assert_eq!(send(wx, MOCK_LAST_SESSION, 0, 0), 0);
+        assert_eq!(send(qq_w, MOCK_LAST_SESSION, 0, 0), 0);
+
+        // 2) 微信来新消息，点击 Focus Window 托盘图标后跳过免打扰(101)并切到首个普通未读(102)。
+        send(wx, WM_SETTEXT, 0, w!("微信 (1)") as _);
+        wait_for("wechat pending unread", || {
+            send(host, WM_APP + 7, 0, 0) & 1 != 0
+        });
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("wechat focuses first normal unread session", || {
+            in_host(host, wx) && send(wx, MOCK_LAST_SESSION, 0, 0) == 102
+        });
+        send(wx, WM_SETTEXT, 0, w!("微信") as _);
+        wait_for("wechat unread cleared", || {
+            send(host, WM_APP + 7, 0, 0) == 0
+        });
+
+        // 3) QQ 来新消息，点击 Focus Window 托盘图标后跳过灰角标(201)并切到红角标普通未读(202)。
+        send(qq_w, WM_SETTEXT, 0, w!("QQ (2)") as _);
+        wait_for("qq pending unread", || {
+            send(host, WM_APP + 7, 0, 0) & 1 != 0
+        });
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("qq focuses red-badge unread session", || {
+            in_host(host, qq_w) && send(qq_w, MOCK_LAST_SESSION, 0, 0) == 202
+        });
+        send(qq_w, WM_SETTEXT, 0, w!("QQ (0)") as _);
+        wait_for("qq unread cleared", || send(host, WM_APP + 7, 0, 0) == 0);
+
+        // 4) 有新消息时通过侧栏手动切账号，不触发自动跳转会话。
+        send(wx, MOCK_LAST_SESSION, 1, 0);
+        send(wx, WM_SETTEXT, 0, w!("微信 (3)") as _);
+        wait_for("wechat unread again", || {
+            send(host, WM_APP + 7, 0, 0) & 1 != 0
+        });
+        send(host, WM_APP + 4, 0, 0);
+        wait_for("switched to wechat via sidebar", || in_host(host, wx));
+        thread::sleep(Duration::from_millis(320));
+        assert_eq!(send(wx, MOCK_LAST_SESSION, 0, 0), 0);
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(qq_proc);
+        drop(wx_proc);
+        fs::remove_file(qq).unwrap();
+        let config = exe.with_extension("json");
+        let _ = fs::remove_file(config);
+        println!("PASS: tray click jumps to normal unread session on WeChat & QQ");
     });
 }

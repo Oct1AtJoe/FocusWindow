@@ -1,10 +1,11 @@
 use super::*;
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::mem::ManuallyDrop;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::*;
 
 pub const ACCOUNT_READY: u32 = WM_APP + 9;
@@ -899,10 +900,92 @@ pub fn parse_account_name(kind: Kind, raw: &str) -> Option<String> {
     Some(format!("{prefix}{name}"))
 }
 
-pub struct AccountRequest {
-    pub hwnd: usize,
-    pub pid: u32,
-    pub kind: Kind,
+pub enum UiaRequest {
+    ProbeAccount {
+        hwnd: usize,
+        pid: u32,
+        kind: Kind,
+    },
+    FocusUnread {
+        hwnd: usize,
+        pid: u32,
+        kind: Kind,
+        pane: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WeChatCellStatus {
+    Muted,
+    NormalUnread,
+    NormalRead,
+}
+
+fn class_has_token(class_name: &str, token: &str) -> bool {
+    class_name.split_whitespace().any(|t| t == token)
+}
+
+// 匹配独立未读标注（如 "1条未读"、"99+条未读"、"3 unread"），避免把摘要里的 "[3条]" 误当普通未读。
+fn parse_unread_label(text: &str) -> bool {
+    let s = text.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if let Some(prefix) = s
+        .strip_suffix("条未读")
+        .or_else(|| s.strip_suffix("条新消息"))
+    {
+        let num = prefix.trim().strip_suffix('+').unwrap_or(prefix.trim());
+        return !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+            && num.bytes().any(|b| b != b'0');
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(prefix) = lower
+        .strip_suffix("unread messages")
+        .or_else(|| lower.strip_suffix("unread message"))
+        .or_else(|| lower.strip_suffix("unread"))
+    {
+        let num = prefix.trim().strip_suffix('+').unwrap_or(prefix.trim());
+        return !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+            && num.bytes().any(|b| b != b'0');
+    }
+    false
+}
+
+fn wechat_cell_status(name: &str) -> WeChatCellStatus {
+    let mut unread = false;
+    for raw in name.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "消息免打扰"
+            || line == "免打扰"
+            || line.eq_ignore_ascii_case("muted")
+            || line.contains("消息免打扰")
+        {
+            return WeChatCellStatus::Muted;
+        }
+        if parse_unread_label(line) {
+            unread = true;
+        }
+    }
+    if unread {
+        WeChatCellStatus::NormalUnread
+    } else {
+        WeChatCellStatus::NormalRead
+    }
+}
+
+fn qq_item_is_normal_unread(
+    has_red_badge: bool,
+    has_grey_badge: bool,
+    has_unread_label: bool,
+    has_no_disturb: bool,
+) -> bool {
+    has_red_badge || (has_unread_label && !has_grey_badge && !has_no_disturb)
 }
 
 unsafe fn variant_bstr(text: &str) -> windows::Win32::System::Variant::VARIANT {
@@ -970,9 +1053,536 @@ unsafe fn probe_account(
     parse_account_name(kind, &name)
 }
 
-pub fn account_worker(host: HWND) -> (SyncSender<AccountRequest>, Receiver<(usize, String)>) {
+unsafe fn find_by_str_prop(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+    value: &str,
+) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+    use windows::Win32::System::Variant::VariantClear;
+    use windows::Win32::UI::Accessibility::TreeScope_Descendants;
+    let mut val = variant_bstr(value);
+    let cond = uia.CreatePropertyCondition(prop, &val);
+    let _ = VariantClear(&mut val);
+    cond.ok()
+        .and_then(|c| el.FindFirst(TreeScope_Descendants, &c).ok())
+}
+
+// 向目标窗口异步投递客户区坐标点击（不移动用户物理鼠标指针），解决微信 4.x Qt UIA Invoke/Select 为空实现的问题。
+unsafe fn post_client_click(target: HWND, br: windows::Win32::Foundation::RECT) -> bool {
+    if br.right <= br.left || br.bottom <= br.top || IsWindow(target) == 0 {
+        return false;
+    }
+    let mut pt = POINT {
+        x: (br.left + br.right) / 2,
+        y: (br.top + br.bottom) / 2,
+    };
+    if ScreenToClient(target, &mut pt) == 0 {
+        return false;
+    }
+    let mut cr = RECT::default();
+    if GetClientRect(target, &mut cr) == 0
+        || pt.x < 0
+        || pt.y < 0
+        || pt.x >= cr.right
+        || pt.y >= cr.bottom
+    {
+        return false;
+    }
+    let lp = (((pt.y as u16) as usize) << 16 | (pt.x as u16) as usize) as isize;
+    PostMessageW(target, WM_MOUSEMOVE, 0, lp);
+    PostMessageW(target, WM_LBUTTONDOWN, 1, lp); // MK_LBUTTON
+    std::thread::sleep(Duration::from_millis(25));
+    PostMessageW(target, WM_LBUTTONUP, 0, lp);
+    true
+}
+
+unsafe fn activate_uia_element(
+    hwnd: HWND,
+    kind: Kind,
+    el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> bool {
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+        IUIAutomationSelectionItemPattern, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
+        UIA_SelectionItemPatternId,
+    };
+    let sel = el
+        .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        .ok();
+    let is_selected = || {
+        sel.as_ref()
+            .and_then(|p| p.CurrentIsSelected().ok())
+            .is_some_and(|b| b.as_bool())
+    };
+    if is_selected() {
+        return true;
+    }
+    let invoked = el
+        .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+        .ok()
+        .is_some_and(|p| p.Invoke().is_ok());
+    if invoked {
+        if kind == Kind::WeChat {
+            // 真实微信 4.x Qt 的 Invoke/Select 对外返回 S_OK 但不切换会话，校验未选中则改走客户区坐标点击。
+            if sel.is_some() {
+                std::thread::sleep(Duration::from_millis(45));
+                if is_selected() {
+                    return true;
+                }
+                if let Some(ref p) = sel {
+                    let _ = p.Select();
+                    std::thread::sleep(Duration::from_millis(45));
+                    if is_selected() {
+                        return true;
+                    }
+                }
+                if let Ok(br) = el.CurrentBoundingRectangle() {
+                    if post_client_click(hwnd, br) {
+                        return true;
+                    }
+                }
+            }
+            return true;
+        }
+        return true;
+    }
+    if let Some(ref p) = sel {
+        if p.Select().is_ok() {
+            std::thread::sleep(Duration::from_millis(45));
+            if is_selected() {
+                return true;
+            }
+        }
+    }
+    if let Ok(br) = el.CurrentBoundingRectangle() {
+        let click_target = if kind == Kind::Qq {
+            let sub = FindWindowExW(hwnd, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null());
+            if sub.is_null() {
+                hwnd
+            } else {
+                sub
+            }
+        } else {
+            hwnd
+        };
+        if post_client_click(click_target, br) {
+            return true;
+        }
+    }
+    el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+        .ok()
+        .is_some_and(|p| p.DoDefaultAction().is_ok())
+}
+
+unsafe fn is_active_embedded(host: HWND, pane: HWND, hwnd: HWND, pid: u32) -> bool {
+    let mut cur_pid = 0;
+    if GetWindowThreadProcessId(hwnd, &mut cur_pid) == 0
+        || cur_pid != pid
+        || IsHungAppWindow(hwnd) != 0
+        || GetParent(hwnd) != pane
+        || GetParent(pane) != host
+        || IsWindowVisible(host) == 0
+        || IsIconic(host) != 0
+        || IsWindowVisible(pane) == 0
+    {
+        return false;
+    }
+    let mut r = RECT::default();
+    if GetClientRect(pane, &mut r) == 0 || r.right <= 2 || r.bottom <= 2 {
+        return false;
+    }
+    let mut pt = POINT {
+        x: r.right / 2,
+        y: r.bottom / 2,
+    };
+    ClientToScreen(pane, &mut pt) != 0
+        && ScreenToClient(host, &mut pt) != 0
+        && ChildWindowFromPointEx(host, pt, CWP_SKIPINVISIBLE) == pane
+}
+
+unsafe fn ensure_wechat_session_list(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    root: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    hwnd: HWND,
+) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+    use windows::Win32::System::Variant::VariantClear;
+    use windows::Win32::UI::Accessibility::{
+        TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId,
+    };
+    let find_list = || {
+        find_by_str_prop(uia, root, UIA_AutomationIdPropertyId, "session_list")
+            .or_else(|| find_by_str_prop(uia, root, UIA_ClassNamePropertyId, "mmui::XTableView"))
+            .filter(|el| {
+                el.CurrentBoundingRectangle()
+                    .is_ok_and(|r| r.right > r.left && r.bottom > r.top)
+            })
+    };
+    if let Some(list) = find_list() {
+        return Some(list);
+    }
+    // 当前可能停在通讯录/收藏等页，先点左侧「微信/聊天」导航项切回会话列表。
+    let mut wr = RECT::default();
+    if GetWindowRect(hwnd, &mut wr) == 0 {
+        return None;
+    }
+    let max_x = wr.left + (100 * GetDpiForWindow(hwnd).clamp(96, 480) as i32 + 48) / 96;
+    let mut val = variant_bstr("mmui::XTabBarItem");
+    let cond = uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &val);
+    let _ = VariantClear(&mut val);
+    if let Ok(all) = cond
+        .ok()
+        .and_then(|c| root.FindAll(TreeScope_Descendants, &c).ok())
+        .ok_or(())
+    {
+        let len = all.Length().unwrap_or(0).min(12);
+        let mut fallback = None;
+        let mut best_y = i32::MAX;
+        for idx in 0..len {
+            let Ok(btn) = all.GetElement(idx) else {
+                continue;
+            };
+            let Ok(br) = btn.CurrentBoundingRectangle() else {
+                continue;
+            };
+            if br.right <= br.left || br.bottom <= br.top || br.left >= max_x {
+                continue;
+            }
+            let name = btn.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+            let t = name.trim();
+            if t == "微信" || t == "聊天" || t.eq_ignore_ascii_case("chats") {
+                if !post_client_click(hwnd, br) {
+                    activate_uia_element(hwnd, Kind::WeChat, &btn);
+                }
+                std::thread::sleep(Duration::from_millis(120));
+                return find_list();
+            }
+            if br.top < best_y {
+                best_y = br.top;
+                fallback = Some((btn, br));
+            }
+        }
+        if let Some((btn, br)) = fallback {
+            if !post_client_click(hwnd, br) {
+                activate_uia_element(hwnd, Kind::WeChat, &btn);
+            }
+            std::thread::sleep(Duration::from_millis(120));
+            return find_list();
+        }
+    }
+    None
+}
+
+unsafe fn focus_wechat_unread(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    hwnd: HWND,
+    templates: &mut Option<badge::Templates>,
+) -> bool {
+    let Ok(root) = uia.ElementFromHandle(windows::Win32::Foundation::HWND(hwnd)) else {
+        return false;
+    };
+    let Some(list) = ensure_wechat_session_list(uia, &root, hwnd) else {
+        return false;
+    };
+    let Ok(list_rect) = list.CurrentBoundingRectangle() else {
+        return false;
+    };
+    let Ok(walker) = uia.ControlViewWalker() else {
+        return false;
+    };
+    let mut items = Vec::new();
+    let mut cur = walker.GetFirstChildElement(&list).ok();
+    while let Some(el) = cur {
+        if items.len() >= 40 {
+            break;
+        }
+        if let Ok(br) = el.CurrentBoundingRectangle() {
+            if br.right > br.left
+                && br.bottom > br.top
+                && br.bottom > list_rect.top
+                && br.top < list_rect.bottom
+            {
+                items.push((br.top, br, el.clone()));
+            }
+        }
+        cur = walker.GetNextSiblingElement(&el).ok();
+    }
+    items.sort_by_key(|(top, _, _)| *top);
+
+    let mut fallback_els = Vec::new();
+    let mut fallback_rects = Vec::new();
+    for (_, br, el) in items {
+        let name = el.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+        match wechat_cell_status(&name) {
+            WeChatCellStatus::Muted => continue,
+            WeChatCellStatus::NormalUnread => return activate_uia_element(hwnd, Kind::WeChat, &el),
+            WeChatCellStatus::NormalRead => {
+                let mut tl = POINT {
+                    x: br.left,
+                    y: br.top,
+                };
+                let mut rb = POINT {
+                    x: br.right,
+                    y: br.bottom,
+                };
+                if ScreenToClient(hwnd, &mut tl) != 0 && ScreenToClient(hwnd, &mut rb) != 0 {
+                    fallback_els.push(el);
+                    fallback_rects.push((tl.x, tl.y, rb.x, rb.y));
+                }
+            }
+        }
+    }
+    if fallback_rects.is_empty() {
+        return false;
+    }
+    let tmpl = templates.get_or_insert_with(|| badge::Templates::build());
+    let Some(idx) = badge::find_wechat_badge_row(hwnd, &fallback_rects, tmpl) else {
+        return false;
+    };
+    activate_uia_element(hwnd, Kind::WeChat, &fallback_els[idx])
+}
+
+unsafe fn find_qq_session_list(
+    walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
+    scope: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+    let mut q = VecDeque::new();
+    q.push_back(scope.clone());
+    let mut visited = 0usize;
+    while let Some(cur) = q.pop_front() {
+        if visited >= 2000 {
+            break;
+        }
+        visited += 1;
+        if let Ok(cls) = cur.CurrentClassName() {
+            let s = cls.to_string();
+            if class_has_token(&s, "recent-contact-list")
+                && cur
+                    .CurrentBoundingRectangle()
+                    .is_ok_and(|r| r.right > r.left && r.bottom > r.top)
+            {
+                return Some(cur);
+            }
+            if class_has_token(&s, "ml-list") || class_has_token(&s, "chat-msg-area") {
+                continue;
+            }
+        }
+        let mut child = walker.GetFirstChildElement(&cur).ok();
+        while let Some(ch) = child {
+            q.push_back(ch.clone());
+            child = walker.GetNextSiblingElement(&ch).ok();
+        }
+    }
+    None
+}
+
+unsafe fn switch_qq_to_messages_tab(
+    hwnd: HWND,
+    walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
+    scope: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> bool {
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationTogglePattern, ToggleState_On, UIA_ButtonControlTypeId, UIA_TogglePatternId,
+    };
+    let mut q = VecDeque::new();
+    q.push_back(scope.clone());
+    let mut visited = 0usize;
+    while let Some(cur) = q.pop_front() {
+        if visited >= 1200 {
+            break;
+        }
+        visited += 1;
+        let is_btn = cur
+            .CurrentControlType()
+            .is_ok_and(|t| t == UIA_ButtonControlTypeId);
+        if is_btn {
+            let cls = cur
+                .CurrentClassName()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let name = cur.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+            if class_has_token(&cls, "nav-item")
+                && (name.contains("消息") || name.to_ascii_lowercase().contains("message"))
+            {
+                if let Ok(tp) =
+                    cur.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                {
+                    if tp.CurrentToggleState().ok() != Some(ToggleState_On) && tp.Toggle().is_ok() {
+                        return true;
+                    }
+                }
+                return activate_uia_element(hwnd, Kind::Qq, &cur);
+            }
+        }
+        let mut child = walker.GetFirstChildElement(&cur).ok();
+        while let Some(ch) = child {
+            q.push_back(ch.clone());
+            child = walker.GetNextSiblingElement(&ch).ok();
+        }
+    }
+    false
+}
+
+unsafe fn qq_contact_item_unread(
+    raw: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
+    item: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> bool {
+    let mut q = VecDeque::new();
+    q.push_back(item.clone());
+    let (mut visited, mut has_red, mut has_grey, mut has_label, mut has_no_disturb) =
+        (0usize, false, false, false, false);
+    while let Some(cur) = q.pop_front() {
+        if visited >= 80 {
+            break;
+        }
+        visited += 1;
+        let cls = cur
+            .CurrentClassName()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let name = cur.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+        if class_has_token(&cls, "q-badge__grey") || class_has_token(&cls, "q-badge__gray") {
+            has_grey = true;
+        } else if class_has_token(&cls, "q-badge__red") || class_has_token(&cls, "red-dot") {
+            has_red = true;
+        }
+        if class_has_token(&cls, "no-disturb-icon") || name.trim() == "免打扰" {
+            has_no_disturb = true;
+        }
+        if parse_unread_label(&name) {
+            has_label = true;
+        }
+        let mut child = raw.GetFirstChildElement(&cur).ok();
+        while let Some(ch) = child {
+            q.push_back(ch.clone());
+            child = raw.GetNextSiblingElement(&ch).ok();
+        }
+    }
+    qq_item_is_normal_unread(has_red, has_grey, has_label, has_no_disturb)
+}
+
+unsafe fn focus_qq_unread(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    hwnd: HWND,
+) -> bool {
+    use windows::Win32::UI::Accessibility::UIA_AutomationIdPropertyId;
+    let Ok(root) = uia.ElementFromHandle(windows::Win32::Foundation::HWND(hwnd)) else {
+        return false;
+    };
+    let scope =
+        find_by_str_prop(uia, &root, UIA_AutomationIdPropertyId, "RootWebArea").unwrap_or(root);
+    let Ok(walker) = uia.ControlViewWalker() else {
+        return false;
+    };
+    let Ok(raw) = uia.RawViewWalker() else {
+        return false;
+    };
+    let list = match find_qq_session_list(&walker, &scope) {
+        Some(el) => el,
+        None => {
+            if !switch_qq_to_messages_tab(hwnd, &walker, &scope) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+            let Some(el) = find_qq_session_list(&walker, &scope) else {
+                return false;
+            };
+            el
+        }
+    };
+    let Ok(list_rect) = list.CurrentBoundingRectangle() else {
+        return false;
+    };
+    let mut items = Vec::new();
+    let mut q = VecDeque::new();
+    q.push_back(list);
+    let mut visited = 0usize;
+    while let Some(cur) = q.pop_front() {
+        if visited >= 400 || items.len() >= 40 {
+            break;
+        }
+        visited += 1;
+        let cls = cur
+            .CurrentClassName()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if class_has_token(&cls, "recent-contact-item") {
+            if let Ok(br) = cur.CurrentBoundingRectangle() {
+                if br.right > br.left
+                    && br.bottom > br.top
+                    && br.bottom > list_rect.top
+                    && br.top < list_rect.bottom
+                {
+                    items.push((br.top, cls, cur));
+                }
+            }
+            continue;
+        }
+        let mut child = walker.GetFirstChildElement(&cur).ok();
+        while let Some(ch) = child {
+            q.push_back(ch.clone());
+            child = walker.GetNextSiblingElement(&ch).ok();
+        }
+    }
+    items.sort_by_key(|(top, _, _)| *top);
+    for (_, cls, item) in items {
+        if qq_contact_item_unread(&raw, &item) {
+            if class_has_token(&cls, "recent-contact-item--selected") {
+                return true;
+            }
+            if activate_uia_element(hwnd, Kind::Qq, &item) {
+                std::thread::sleep(Duration::from_millis(60));
+                let selected_now = item
+                    .CurrentClassName()
+                    .map(|s| class_has_token(&s.to_string(), "recent-contact-item--selected"))
+                    .unwrap_or(true);
+                if !selected_now {
+                    if let Ok(br) = item.CurrentBoundingRectangle() {
+                        let sub = FindWindowExW(
+                            hwnd,
+                            null_mut(),
+                            w!("Chrome_RenderWidgetHostHWND"),
+                            null(),
+                        );
+                        post_client_click(if sub.is_null() { hwnd } else { sub }, br);
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+    }
+    false
+}
+
+unsafe fn focus_unread_with_retry(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    host: HWND,
+    pane: HWND,
+    hwnd: HWND,
+    pid: u32,
+    kind: Kind,
+    templates: &mut Option<badge::Templates>,
+) {
+    // 窗口刚从离屏表面切回宿主时预留硬件渲染首帧时间，并做补试；若用户已切走账号则立刻放弃。
+    for delay_ms in [100u64, 180, 260] {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        if !is_active_embedded(host, pane, hwnd, pid) {
+            return;
+        }
+        let done = match kind {
+            Kind::WeChat => focus_wechat_unread(uia, hwnd, templates),
+            Kind::Qq => focus_qq_unread(uia, hwnd),
+        };
+        if done {
+            return;
+        }
+    }
+}
+
+pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<(usize, String)>) {
     let owner = host as usize;
-    let (tx, rx) = mpsc::sync_channel::<AccountRequest>(32);
+    let (tx, rx) = mpsc::sync_channel::<UiaRequest>(32);
     let (out_tx, out_rx) = mpsc::channel::<(usize, String)>();
     std::thread::spawn(move || unsafe {
         use windows::Win32::System::Com::{
@@ -983,21 +1593,42 @@ pub fn account_worker(host: HWND) -> (SyncSender<AccountRequest>, Receiver<(usiz
         let init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let uia =
             CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+        let mut templates: Option<badge::Templates> = None;
         while let Ok(job) = rx.recv() {
             let Some(ref uia) = uia else {
                 continue;
             };
-            let hwnd = job.hwnd as HWND;
-            let mut pid = 0;
-            if GetWindowThreadProcessId(hwnd, &mut pid) == 0
-                || pid != job.pid
-                || IsHungAppWindow(hwnd) != 0
-            {
-                continue;
-            }
-            if let Some(account) = probe_account(uia, hwnd, job.kind) {
-                if out_tx.send((job.hwnd, account)).is_ok() {
-                    PostMessageW(owner as _, ACCOUNT_READY, 0, 0);
+            match job {
+                UiaRequest::ProbeAccount { hwnd, pid, kind } => {
+                    let hwnd_ptr = hwnd as HWND;
+                    let mut cur_pid = 0;
+                    if GetWindowThreadProcessId(hwnd_ptr, &mut cur_pid) == 0
+                        || cur_pid != pid
+                        || IsHungAppWindow(hwnd_ptr) != 0
+                    {
+                        continue;
+                    }
+                    if let Some(account) = probe_account(uia, hwnd_ptr, kind) {
+                        if out_tx.send((hwnd, account)).is_ok() {
+                            PostMessageW(owner as _, ACCOUNT_READY, 0, 0);
+                        }
+                    }
+                }
+                UiaRequest::FocusUnread {
+                    hwnd,
+                    pid,
+                    kind,
+                    pane,
+                } => {
+                    focus_unread_with_retry(
+                        uia,
+                        owner as HWND,
+                        pane as HWND,
+                        hwnd as HWND,
+                        pid,
+                        kind,
+                        &mut templates,
+                    );
                 }
             }
         }
@@ -1032,4 +1663,54 @@ fn account_name_parsing_and_platform_isolation() {
     );
     assert_eq!(parse_account_name(Kind::WeChat, "   "), None);
     assert_eq!(parse_account_name(Kind::Qq, "的头像"), None);
+}
+
+#[test]
+fn unread_session_filtering_rules() {
+    assert!(parse_unread_label("1条未读"));
+    assert!(parse_unread_label("99+条未读"));
+    assert!(parse_unread_label("2条新消息"));
+    assert!(parse_unread_label("3 unread"));
+    assert!(parse_unread_label("1 unread message"));
+    assert!(!parse_unread_label("0条未读"));
+    assert!(!parse_unread_label("[3条] 通知内容"));
+    assert!(!parse_unread_label("明天开会未读"));
+
+    assert_eq!(
+        wechat_cell_status("工作群\n[4条] 收到\n11:22\n消息免打扰\n"),
+        WeChatCellStatus::Muted
+    );
+    assert_eq!(
+        wechat_cell_status("通知群\n2条未读\n11:22\n消息免打扰"),
+        WeChatCellStatus::Muted
+    );
+    assert_eq!(
+        wechat_cell_status("Alice\n2条未读\n你好\n11:23"),
+        WeChatCellStatus::NormalUnread
+    );
+    // 服务号摘要带 [3条] 但无独立未读行，交由后续头像红数字角标判定，避免误切纯红点服务号。
+    assert_eq!(
+        wechat_cell_status("服务号\n[3条] 账单提醒\n00:03"),
+        WeChatCellStatus::NormalRead
+    );
+
+    assert!(qq_item_is_normal_unread(true, false, true, false));
+    assert!(qq_item_is_normal_unread(true, false, false, false));
+    assert!(qq_item_is_normal_unread(false, false, true, false));
+    assert!(!qq_item_is_normal_unread(false, true, true, false));
+    assert!(!qq_item_is_normal_unread(false, false, true, true));
+    assert!(!qq_item_is_normal_unread(false, false, false, false));
+
+    assert!(class_has_token(
+        "q-badge-sub q-badge-num q-badge__red",
+        "q-badge__red"
+    ));
+    assert!(!class_has_token(
+        "q-badge-sub q-badge-num q-badge__grey",
+        "q-badge__red"
+    ));
+    assert!(class_has_token(
+        "recent-contact-item recent-contact-item--selected",
+        "recent-contact-item"
+    ));
 }
