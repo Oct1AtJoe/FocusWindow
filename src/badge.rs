@@ -1,11 +1,21 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use windows_sys::Win32::Storage::Xps::{PrintWindow, PW_CLIENTONLY};
 
 pub const READY: u32 = WM_APP + 2;
 pub const QQ_READY: u32 = WM_APP + 8;
+pub const RESULT_READY: u32 = WM_APP + 14;
 pub static PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub struct SampleResult {
+    pub kind: Kind,
+    pub hwnd: usize,
+    pub pid: u32,
+    pub pane: usize,
+    pub generation: u64,
+    pub badge: Badge,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Badge {
@@ -15,13 +25,6 @@ pub enum Badge {
 }
 
 impl Badge {
-    pub fn to_lparam(self) -> isize {
-        match self {
-            Self::None => 0,
-            Self::Dot => -1,
-            Self::Count(n) => n.clamp(1, 100) as isize,
-        }
-    }
     pub fn from_lparam(lp: isize) -> Self {
         if lp < 0 {
             Self::Dot
@@ -38,6 +41,7 @@ pub struct Request {
     pub hwnd: usize,
     pub pid: u32,
     pub pane: usize,
+    pub generation: u64,
     pub root: usize,
     pub allow_full: bool,
 }
@@ -215,9 +219,10 @@ impl Templates {
     }
 }
 
-pub fn worker(host: HWND) -> SyncSender<Request> {
+pub fn worker(host: HWND) -> (SyncSender<Request>, Receiver<SampleResult>) {
     let owner = host as usize;
     let (tx, rx) = mpsc::sync_channel::<Request>(16);
+    let (out_tx, out_rx) = mpsc::channel::<SampleResult>();
     std::thread::spawn(move || {
         let templates = unsafe { Templates::build() };
         while let Ok(job) = rx.recv() {
@@ -236,22 +241,29 @@ pub fn worker(host: HWND) -> SyncSender<Request> {
                 }
                 if let Some(badge) = sample(hwnd, job.kind, job.allow_full, &templates) {
                     if job.current() {
-                        let event = if job.kind == Kind::Qq {
-                            QQ_READY
-                        } else {
-                            READY
-                        };
-                        PostMessageW(owner as _, event, job.pane, badge.to_lparam());
+                        if out_tx
+                            .send(SampleResult {
+                                kind: job.kind,
+                                hwnd: job.hwnd,
+                                pid: job.pid,
+                                pane: job.pane,
+                                generation: job.generation,
+                                badge,
+                            })
+                            .is_ok()
+                        {
+                            PostMessageW(owner as _, RESULT_READY, 0, 0);
+                        }
                     }
                 }
             }
         }
     });
-    tx
+    (tx, out_rx)
 }
 
 // 查找微信 4.x 内部的实际渲染子窗口（MMUIRenderSubWindow / MMUIRenderSubWindowHW）及其相对主窗口客户区的偏移。
-unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32)> {
+pub(crate) unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32)> {
     unsafe extern "system" fn visit(child: HWND, data: LPARAM) -> i32 {
         let mut cls = [0u16; 64];
         let len = GetClassNameW(child, cls.as_mut_ptr(), cls.len() as i32);

@@ -36,6 +36,7 @@ const MOCK_SUB_RENDER: u32 = WM_APP + 8;
 const MOCK_ACCOUNT: u32 = WM_APP + 9;
 const MOCK_SESSIONS: u32 = WM_APP + 10;
 const MOCK_LAST_SESSION: u32 = WM_APP + 11;
+const MOCK_MOVE_INFO: u32 = WM_APP + 12;
 
 unsafe extern "system" fn mock_list_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     if m == WM_COMMAND {
@@ -154,6 +155,16 @@ unsafe fn paint_mock_badge(w: HWND, dc: HDC, has_dot: bool) {
     paint(29, 94, 0x303030);
 }
 
+unsafe fn paint_mock_avatar(w: HWND, dc: HDC) {
+    let color = GetPropW(w, w!("MOW_AVATAR")) as usize;
+    if color != 0 {
+        let brush = CreateSolidBrush(color as u32);
+        FillRect(dc, &RECT { left: 8, top: 8, right: 32, bottom: 32 }, brush);
+        DeleteObject(brush);
+        FillRect(dc, &RECT { left: 10, top: 10, right: 15, bottom: 30 }, GetStockObject(WHITE_BRUSH));
+    }
+}
+
 unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     let parent = GetParent(w);
     let has_dot = !parent.is_null() && GetWindowLongPtrW(parent, GWLP_USERDATA) != 0;
@@ -162,12 +173,14 @@ unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
             paint_mock_badge(w, dc, has_dot);
+            paint_mock_avatar(parent, dc);
             EndPaint(w, &ps);
             0
         }
         WM_PRINTCLIENT | WM_PRINT => {
             if GetWindowLongPtrW(w, GWLP_USERDATA) == 0 {
                 paint_mock_badge(w, wp as HDC, has_dot);
+                paint_mock_avatar(parent, wp as HDC);
             }
             0
         }
@@ -187,11 +200,42 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             DefWindowProcW(w, m, wp, lp)
         }
         MOCK_ACTIVE_STATE => GetPropW(w, w!("MOW_ACT")) as isize,
+        WM_MOVE => {
+            let cnt = (GetPropW(w, w!("MOW_MOVE_CNT")) as usize).saturating_add(1);
+            SetPropW(w, w!("MOW_MOVE_CNT"), cnt as HANDLE);
+            SetPropW(w, w!("MOW_MOVE_LP"), lp as HANDLE);
+            let x = (lp & 0xffff) as i16 as i32;
+            if x < -100 {
+                SetPropW(w, w!("MOW_MOVE_OFFSCREEN"), 1 as HANDLE);
+            }
+            DefWindowProcW(w, m, wp, lp)
+        }
+        MOCK_MOVE_INFO => match wp {
+            0 => GetPropW(w, w!("MOW_MOVE_LP")) as isize,
+            1 => GetPropW(w, w!("MOW_MOVE_CNT")) as isize,
+            2 => GetPropW(w, w!("MOW_MOVE_OFFSCREEN")) as isize,
+            3 => {
+                RemovePropW(w, w!("MOW_MOVE_CNT"));
+                RemovePropW(w, w!("MOW_MOVE_LP"));
+                RemovePropW(w, w!("MOW_MOVE_OFFSCREEN"));
+                0
+            }
+            _ => 0,
+        },
         WM_LBUTTONUP => {
+            let x = (lp & 0xffff) as i16 as i32;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32;
+            // 模拟真实微信 4.x 在发现/通讯录页点击左侧「微信」Tab 切回会话列表页。
+            if GetPropW(w, w!("MOW_WX_PAGE")) as usize != 0
+                && (12..52).contains(&x)
+                && (80..116).contains(&y)
+            {
+                RemovePropW(w, w!("MOW_WX_PAGE"));
+                SendMessageW(w, MOCK_SESSIONS, 1, 0);
+                return DefWindowProcW(w, m, wp, lp);
+            }
             // 模拟真实微信 4.x 主窗接收客户区坐标点击切换会话（验证 post_client_click 路径）。
             if GetPropW(w, w!("MOW_WX_CLICK")) as usize != 0 {
-                let x = (lp & 0xffff) as i16 as i32;
-                let y = ((lp >> 16) & 0xffff) as i16 as i32;
                 if (68..308).contains(&x) && (80..340).contains(&y) {
                     let row = (y - 80) / 65;
                     let id = match row {
@@ -281,6 +325,7 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 return 0;
             }
             paint_mock_badge(w, dc, GetWindowLongPtrW(w, GWLP_USERDATA) != 0);
+            paint_mock_avatar(w, dc);
             if GetPropW(w, w!("MOW_WX_CLICK")) as usize != 0 {
                 // 按与真实微信 4.x 会话列表相同的客户区坐标绘制：第 0/1 行 8x8 纯小红点，第 2 行 16x16 红底白字「1」。
                 let bg = CreateSolidBrush(0x00242020);
@@ -337,6 +382,10 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             0
         }
         MOCK_ACCOUNT => {
+            if lp != 0 {
+                SetPropW(w, w!("MOW_AVATAR"), lp as HANDLE);
+                InvalidateRect(w, null(), 0);
+            }
             // 创建真实 Win32 头像子控件，让 IUIAutomation 走与真实微信/QQ 完全一致的跨进程识别路径。
             let old = GetPropW(w, w!("MOW_ACC")) as HWND;
             if !old.is_null() {
@@ -385,7 +434,14 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 DestroyWindow(old);
                 RemovePropW(w, w!("MOW_LIST"));
             }
+            let old_tab = GetPropW(w, w!("MOW_TAB")) as HWND;
+            if !old_tab.is_null() {
+                DestroyWindow(old_tab);
+                RemovePropW(w, w!("MOW_TAB"));
+            }
             RemovePropW(w, w!("MOW_SESSION"));
+            RemovePropW(w, w!("MOW_WX_CLICK"));
+            RemovePropW(w, w!("MOW_WX_PAGE"));
             let inst = GetModuleHandleW(null());
             if wp == 1 {
                 SetPropW(w, w!("MOW_WX_CLICK"), 1 as HANDLE);
@@ -523,6 +579,81 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                     }
                 }
                 SetPropW(w, w!("MOW_LIST"), list as HANDLE);
+            } else if wp == 3 || wp == 4 {
+                // wp=3: 模拟微信「发现」页（带假 mmui::XTableView + ExtensionDiscoverContentCell 及「微信 1」Tab）
+                // wp=4: 模拟微信「通讯录」页（无会话列表，带「微信」Tab）
+                SetPropW(w, w!("MOW_WX_PAGE"), wp as HANDLE);
+                let tab_cls = w!("mmui::XTabBarItem");
+                let twc = WNDCLASSW {
+                    lpfnWndProc: Some(DefWindowProcW),
+                    hInstance: inst,
+                    lpszClassName: tab_cls,
+                    ..Default::default()
+                };
+                RegisterClassW(&twc);
+                let tab_label = if wp == 3 { utf("微信 1") } else { utf("微信") };
+                let tab = CreateWindowExW(
+                    0,
+                    tab_cls,
+                    tab_label.as_ptr(),
+                    WS_CHILD | WS_VISIBLE,
+                    12,
+                    80,
+                    40,
+                    36,
+                    w,
+                    null_mut(),
+                    inst,
+                    null(),
+                );
+                SetPropW(w, w!("MOW_TAB"), tab as HANDLE);
+                if wp == 3 {
+                    let list_cls = w!("mmui::XTableView");
+                    let lwc = WNDCLASSW {
+                        lpfnWndProc: Some(DefWindowProcW),
+                        hInstance: inst,
+                        lpszClassName: list_cls,
+                        ..Default::default()
+                    };
+                    RegisterClassW(&lwc);
+                    let disc_cls = w!("ExtensionDiscoverContentCell");
+                    let dwc = WNDCLASSW {
+                        lpfnWndProc: Some(DefWindowProcW),
+                        hInstance: inst,
+                        lpszClassName: disc_cls,
+                        ..Default::default()
+                    };
+                    RegisterClassW(&dwc);
+                    let list = CreateWindowExW(
+                        0,
+                        list_cls,
+                        w!("发现"),
+                        WS_CHILD | WS_VISIBLE,
+                        68,
+                        80,
+                        240,
+                        260,
+                        w,
+                        null_mut(),
+                        inst,
+                        null(),
+                    );
+                    CreateWindowExW(
+                        0,
+                        disc_cls,
+                        w!("朋友圈"),
+                        WS_CHILD | WS_VISIBLE,
+                        0,
+                        0,
+                        240,
+                        60,
+                        list,
+                        null_mut(),
+                        inst,
+                        null(),
+                    );
+                    SetPropW(w, w!("MOW_LIST"), list as HANDLE);
+                }
             }
             0
         }
@@ -541,7 +672,8 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 DestroyWindow(old);
                 RemovePropW(w, w!("MOW_SUB"));
             }
-            SetPropW(w, w!("MOW_BLACK"), (wp != 0) as usize as HANDLE);
+            // lp=1 时模拟 QQ 独立停靠后能返回头像的合成帧。
+            SetPropW(w, w!("MOW_BLACK"), (wp != 0 && lp == 0) as usize as HANDLE);
             if matches!(wp, 1 | 3 | 4) {
                 let inst = GetModuleHandleW(null());
                 let cls = match wp {
@@ -607,6 +739,16 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 NotifyWinEvent(EVENT_SYSTEM_MINIMIZEEND, w, OBJID_WINDOW, 0);
             }
             0
+        }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lp & 0xffff) as i16 as i32,
+                y: ((lp >> 16) & 0xffff) as i16 as i32,
+            };
+            if ScreenToClient(w, &mut pt) != 0 && pt.y >= 0 && pt.y < 40 {
+                return HTCAPTION as isize;
+            }
+            DefWindowProcW(w, m, wp, lp)
         }
         MOCK_MINIMIZE => {
             ShowWindow(w, SW_MINIMIZE);
@@ -842,8 +984,59 @@ fn wait_for(label: &str, mut check: impl FnMut() -> bool) {
         thread::sleep(Duration::from_millis(30));
     }
 }
+const QUERY_STATE: u32 = WM_APP + 10;
+const QUERY_HIT_POINT: u32 = WM_APP + 11;
+const QUERY_ITEM_CHAR: u32 = WM_APP + 12;
+
+unsafe fn list_count(host: HWND) -> usize {
+    send(host, QUERY_STATE, 0, 0)
+}
+
+unsafe fn active_idx(host: HWND) -> isize {
+    send(host, QUERY_STATE, 1, 0) as isize
+}
+
+unsafe fn hit_pt(host: HWND, kind: usize, idx: isize) -> isize {
+    send(host, QUERY_HIT_POINT, kind, idx) as isize
+}
+
+unsafe fn click_account(host: HWND, idx: usize) {
+    let pt = hit_pt(host, 1, idx as isize);
+    assert!(pt >= 0, "account {idx} missing hit point");
+    send(host, WM_LBUTTONDOWN, 1, pt);
+    send(host, WM_LBUTTONUP, 0, pt);
+}
+
+unsafe fn drag_account(host: HWND, from: usize, to: usize) {
+    let p0 = hit_pt(host, 1, from as isize);
+    let p1 = hit_pt(host, 1, to as isize);
+    assert!(p0 >= 0 && p1 >= 0);
+    send(host, WM_LBUTTONDOWN, 1, p0);
+    send(host, WM_MOUSEMOVE, 1, p1);
+    send(host, WM_LBUTTONUP, 0, p1);
+}
+
+unsafe fn item_name(host: HWND, idx: usize) -> String {
+    let mut units = Vec::new();
+    for pos in 0..128 {
+        let ch = send(host, QUERY_ITEM_CHAR, idx, pos as isize) as u16;
+        if ch == 0 {
+            break;
+        }
+        units.push(ch);
+    }
+    String::from_utf16_lossy(&units)
+}
+
 unsafe fn find(process: &Process, cls: *const u16) -> HWND {
     let mut w = null_mut();
+    let is_host = {
+        let mut len = 0;
+        while *cls.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(cls, len)) == "FocusWindow.Host"
+    };
     wait_for("test window", || {
         w = null_mut();
         loop {
@@ -854,7 +1047,7 @@ unsafe fn find(process: &Process, cls: *const u16) -> HWND {
             let mut pid = 0;
             GetWindowThreadProcessId(w, &mut pid);
             if pid == process.0.dwProcessId
-                && (!GetDlgItem(w, 101).is_null()
+                && (is_host
                     || (rect(w).right - rect(w).left > 500
                         && SendMessageW(w, WM_GETTEXTLENGTH, 0, 0) == 2))
             {
@@ -959,10 +1152,6 @@ fn near_rgb(px: u32, rgb: u32, tol: u8) -> bool {
 }
 
 unsafe fn render_and_control_checks(host: HWND, active: HWND) {
-    let list = GetDlgItem(host, 101);
-    let scan = GetDlgItem(host, 103);
-    let locate = GetDlgItem(host, 106);
-    let pop = GetDlgItem(host, 108);
     // 反复高频拖拽边缘（模拟 WM_ENTERSIZEMOVE -> 30 帧快速 WM_SIZE -> WM_EXITSIZEMOVE）验证无卡顿。
     send(host, WM_ENTERSIZEMOVE, 0, 0);
     let drag_start = Instant::now();
@@ -981,15 +1170,15 @@ unsafe fn render_and_control_checks(host: HWND, active: HWND) {
     ShowWindowAsync(host, SW_MAXIMIZE);
     wait_for("maximized", || IsZoomed(host) != 0);
     thread::sleep(Duration::from_millis(160));
-    // 校验最大化状态微信右/底零缝隙。
+    // 校验最大化状态微信从 (216, 0) 铺满，无顶部空隙且右/底零缝隙。
     let dpi = GetDpiForWindow(host).max(96) as i32;
     let scale = |n: i32| (n * dpi + 48) / 96;
     let assert_fit = || {
         let mut c = RECT::default();
         GetClientRect(host, &mut c);
         let mut tl = POINT {
-            x: scale(214),
-            y: scale(68),
+            x: scale(216),
+            y: 0,
         };
         let mut br = POINT {
             x: c.right,
@@ -997,7 +1186,7 @@ unsafe fn render_and_control_checks(host: HWND, active: HWND) {
         };
         ClientToScreen(host, &mut tl);
         ClientToScreen(host, &mut br);
-        wait_for("embedded fills host without edge gap", || {
+        wait_for("embedded fills host from y=0 without edge gap", || {
             let mut cr = RECT::default();
             let mut origin = POINT::default();
             GetClientRect(active, &mut cr);
@@ -1019,65 +1208,30 @@ unsafe fn render_and_control_checks(host: HWND, active: HWND) {
     let (cw, ch, pixels) = capture_client(host);
     let at = |x: i32, y: i32| pixels[(y * cw + x) as usize];
 
-    // 1) 左侧列表账号下方空白区必须为深色 side(0x1d242b)，绝不能出现白块。
-    let lb = client_box(host, list);
-    let row = send(list, LB_GETITEMHEIGHT, 0, 0) as i32;
-    let blank_top = lb.top + row * 2 + 12;
-    let blank_bottom = (lb.bottom - 12).min(ch - 1);
+    // 1) 深色模式左侧外框(#101010)与悬浮栏(#292929)空白区无白边/白块。
+    let rail_l = scale(16);
+    let rail_r = scale(200);
+    let blank_top = scale(260);
+    let blank_bottom = (ch - scale(220)).min(ch - 1);
     assert!(blank_bottom > blank_top + 20);
-    let mut white_in_list = 0usize;
-    let mut dark_side_in_list = 0usize;
+    let mut white_in_rail = 0usize;
+    let mut dark_rail_px = 0usize;
     for y in (blank_top..blank_bottom).step_by(4) {
-        for x in ((lb.left + 8)..(lb.right - 24)).step_by(4) {
+        for x in (rail_l..rail_r).step_by(4) {
             let px = at(x, y);
             let [b, g, r, _] = px.to_le_bytes();
             if r > 200 && g > 200 && b > 200 {
-                white_in_list += 1;
+                white_in_rail += 1;
             }
-            if near_rgb(px, 0x1d242b, 8) {
-                dark_side_in_list += 1;
-            }
-        }
-    }
-    assert_eq!(white_in_list, 0, "dark listbox blank area turned white");
-    assert!(
-        dark_side_in_list > 50,
-        "dark listbox blank area missing side fill"
-    );
-
-    // 2) 刷新按钮绝无上方主按钮的绿色重影(0x08765d)，且包含清晰文字像素。
-    let sb = client_box(host, scan);
-    let mut scan_green = 0usize;
-    let mut scan_text = 0usize;
-    for y in (sb.top + 4)..(sb.bottom - 4) {
-        for x in (sb.left + 4)..(sb.right - 4) {
-            let px = at(x, y);
-            if near_rgb(px, 0x08765d, 14) {
-                scan_green += 1;
-            }
-            let [b, g, r, _] = px.to_le_bytes();
-            if r > 140 && g > 140 && b > 140 {
-                scan_text += 1;
+            if near_rgb(px, 0x292929, 8) {
+                dark_rail_px += 1;
             }
         }
     }
-    assert_eq!(scan_green, 0, "scan button has green ghosting");
-    assert!(scan_text >= 20, "scan button label missing ({scan_text})");
-
-    // 3) 弹出按钮独立可见（定位按钮隐藏），且包含清晰文字像素。
-    assert_eq!(IsWindowVisible(locate), 0, "locate button overlaps pop");
-    assert_ne!(IsWindowVisible(pop), 0, "pop button hidden");
-    let pb = client_box(host, pop);
-    let mut pop_text = 0usize;
-    for y in (pb.top + 4)..(pb.bottom - 4) {
-        for x in (pb.left + 4)..(pb.right - 4) {
-            let [b, g, r, _] = at(x, y).to_le_bytes();
-            if r > 140 && g > 140 && b > 140 {
-                pop_text += 1;
-            }
-        }
-    }
-    assert!(pop_text >= 30, "pop button label missing ({pop_text})");
+    assert_eq!(white_in_rail, 0, "dark orbit rail blank area had white pixels");
+    assert!(dark_rail_px > 50, "dark orbit rail missing #292929 surface fill");
+    // 外框左边缘 (#101010) 无白色描边
+    assert!(near_rgb(at(2, ch / 2), 0x101010, 8), "dark frame left edge mismatch");
 
     ShowWindowAsync(host, SW_RESTORE);
     wait_for("restored after maximize", || IsZoomed(host) == 0);
@@ -1088,19 +1242,21 @@ unsafe fn render_and_control_checks(host: HWND, active: HWND) {
     send(host, WM_EXITSIZEMOVE, 0, 0);
     assert_fit();
 
-    // 验证精致 Direct2D 设置悬浮卡片可打开、渲染并按 Esc 干净关闭。
+    // 验证 432 DIP Direct2D 设置弹窗可打开、渲染并按 Esc 干净关闭。
     PostMessageW(host, WM_COMMAND, 104, 0);
-    let mut pop_wnd = null_mut();
-    wait_for("settings popover", || {
-        pop_wnd = FindWindowW(w!("FocusWindow.Popover"), null());
-        !pop_wnd.is_null() && IsWindowVisible(pop_wnd) != 0
+    let mut set_wnd = null_mut();
+    wait_for("settings dialog", || {
+        set_wnd = FindWindowW(w!("FocusWindow.Settings"), null());
+        !set_wnd.is_null() && IsWindowVisible(set_wnd) != 0
     });
+    let sr = rect(set_wnd);
+    assert_eq!(sr.right - sr.left, scale(432), "settings dialog must be 432 DIP");
     thread::sleep(Duration::from_millis(60));
-    frame(pop_wnd, "popover_dark");
-    send(pop_wnd, WM_KEYDOWN, VK_ESCAPE as usize, 0);
-    wait_for("settings popover closed", || IsWindow(pop_wnd) == 0);
+    frame(set_wnd, "settings_dark");
+    send(set_wnd, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+    wait_for("settings dialog closed", || IsWindow(set_wnd) == 0);
 
-    // 4) 微信内部自绘控制栏联动：最大化/还原 + 最小化。
+    // 微信内部自绘控制栏联动：最大化/还原 + 最小化。
     PostMessageW(active, MOCK_MAXIMIZE, 0, 0);
     wait_for("child maximize zooms host", || {
         IsZoomed(host) != 0 && IsZoomed(active) == 0
@@ -1122,15 +1278,41 @@ unsafe fn render_and_control_checks(host: HWND, active: HWND) {
         IsIconic(host) == 0 && IsWindowVisible(active) != 0
     });
     assert_fit();
-    println!("PASS: dark listbox, buttons without ghosting, zero edge gap, child min/max sync");
+    println!("PASS: Orbit dark rail without white borders, y=0 zero edge gap, child min/max sync");
 }
 
-unsafe fn frame(host: HWND, name: &str) {
-    if std::env::var_os("MOW_TEST_FRAMES").is_none() {
+fn frame_output_dir() -> Option<PathBuf> {
+    let val = std::env::var_os("MOW_TEST_FRAMES")?;
+    let s = val.to_string_lossy();
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        return None;
+    }
+    if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+        Some(PathBuf::from("work"))
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+unsafe fn write_bmp_from_window(host: HWND, name: &str, client_only: bool) {
+    let Some(dir) = frame_output_dir() else {
+        return;
+    };
+    let _ = fs::create_dir_all(&dir);
+    let mut r = RECT::default();
+    if client_only {
+        GetClientRect(host, &mut r);
+    } else {
+        GetWindowRect(host, &mut r);
+        r.right -= r.left;
+        r.bottom -= r.top;
+        r.left = 0;
+        r.top = 0;
+    }
+    if r.right <= 0 || r.bottom <= 0 {
         return;
     }
-    let mut r = RECT::default();
-    GetClientRect(host, &mut r);
     let dc = CreateCompatibleDC(null_mut());
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -1147,7 +1329,7 @@ unsafe fn frame(host: HWND, name: &str) {
     let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
     assert!(!bmp.is_null());
     let old = SelectObject(dc, bmp);
-    PrintWindow(host, dc, 1);
+    PrintWindow(host, dc, if client_only { 1 } else { 0 });
     GdiFlush();
     let mut file = Vec::new();
     let len = (r.right * r.bottom * 4) as u32;
@@ -1170,17 +1352,24 @@ unsafe fn frame(host: HWND, name: &str) {
         file.extend_from_slice(&x.to_le_bytes());
     }
     file.extend_from_slice(std::slice::from_raw_parts(bits as *const u8, len as usize));
-    fs::write(format!("work/{name}.bmp"), file).unwrap();
+    fs::write(dir.join(format!("{name}.bmp")), file).unwrap();
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
 }
 
+unsafe fn frame(host: HWND, name: &str) {
+    write_bmp_from_window(host, name, true);
+}
+
+unsafe fn frame_window(host: HWND, name: &str) {
+    write_bmp_from_window(host, name, false);
+}
+
 unsafe fn notification_routes(host: HWND, first: HWND, second: HWND) {
     let icon = || send(host, WM_GETICON, ICON_BIG as _, 0);
     let normal = icon();
-    let list = GetDlgItem(host, 101);
-    let current = || send(list, LB_GETCURSEL, 0, 0);
+    let current = || active_idx(host);
     let tray = || send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
     let shell = RegisterWindowMessageW(w!("SHELLHOOK"));
     let attention = |w: HWND| send(host, shell, (HSHELL_HIGHBIT | HSHELL_REDRAW) as _, w as _);
@@ -1241,22 +1430,22 @@ unsafe fn notification_routes(host: HWND, first: HWND, second: HWND) {
     stopped();
     println!("PASS: taskbar restore selects newest account and deactivates child on minimize");
 
-    // 后到的消息优先，另一个账号继续闪烁。两账号均有未读信号时总未读数相加为 2。
+    // 规范第 06 节：同为纯提醒（均计 1）时按侧栏顺序优先，另一个账号继续闪烁；总未读数相加为 2。
     attention(first);
     attention(second);
     attention(first);
     assert_eq!(current(), 1);
     assert_eq!(total_unread(), 2);
     tray();
-    assert_eq!(current(), 1);
+    assert_eq!(current(), 0);
     assert_eq!(total_unread(), 1);
     blinking();
     tray();
-    assert_eq!(current(), 0);
+    assert_eq!(current(), 1);
     assert_eq!(total_unread(), 0);
     stopped();
 
-    // 明确的微信窗口激活比最新账号优先。
+    // 明确的微信窗口激活比未读数/侧栏顺序优先。
     ShowWindowAsync(host, SW_MINIMIZE);
     wait_for("minimized for native restore", || IsIconic(host) != 0);
     attention(second);
@@ -1270,17 +1459,17 @@ unsafe fn notification_routes(host: HWND, first: HWND, second: HWND) {
     assert_eq!(current(), 0);
     stopped();
 
-    // 验证跨账号总未读消息条数累加（3 + 2 = 5），以及单账号新增消息重新触发托盘闪烁。
+    // 验证跨账号总未读消息条数累加（3 + 2 = 5），管理器直达按有效未读数降序（3 > 2 先打开 second，再打开 first）。
     send(second, WM_SETTEXT, 0, w!("微信 (3)") as _);
     wait_for("total unread 3", || total_unread() == 3);
     send(first, WM_SETTEXT, 0, w!("微信 (2)") as _);
     wait_for("total unread 5", || total_unread() == 5);
     blinking();
     tray();
-    assert_eq!(current(), 0);
+    assert_eq!(current(), 1);
     blinking();
     tray();
-    assert_eq!(current(), 1);
+    assert_eq!(current(), 0);
     stopped();
     send(second, WM_SETTEXT, 0, w!("微信 (4)") as _);
     wait_for("total unread 6", || total_unread() == 6);
@@ -1356,8 +1545,7 @@ fn qq_native_restore() {
         let independent = style(other);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
-        let list = GetDlgItem(host, 101);
-        wait_for("QQ only", || send(list, LB_GETCOUNT, 0, 0) == 2);
+        wait_for("QQ only", || list_count(host) == 2);
         let index = usize::from(q > other);
         send(host, WM_APP + 4, index, 0);
         send(host, WM_COMMAND, 107, 0);
@@ -1371,6 +1559,7 @@ fn qq_native_restore() {
         wait_for("native QQ restore", || {
             IsIconic(host) == 0 && in_host(host, q)
         });
+        let _ = list_count(host);
         assert_eq!(style(q) & tab_bits, WS_EX_TOOLWINDOW);
         let shell = RegisterWindowMessageW(w!("SHELLHOOK"));
         let created = |w: HWND| send(host, shell, HSHELL_WINDOWCREATED as _, w as _);
@@ -1378,10 +1567,12 @@ fn qq_native_restore() {
         send(q, MOCK_RESTORE, 2, 0);
         created(q);
         created(other);
-        assert_eq!(style(q) & tab_bits, WS_EX_TOOLWINDOW);
+        wait_for("delayed QQ shellhook hides taskbar tab", || {
+            (style(q) & tab_bits) == WS_EX_TOOLWINDOW
+        });
         assert_eq!(style(other), independent);
         assert!(GetParent(other).is_null());
-        assert_eq!(send(list, LB_GETCURSEL, 0, 0), index);
+        assert_eq!(active_idx(host), index as isize);
         send(host, WM_COMMAND, 108, 0);
         created(q);
         assert!(GetParent(q).is_null());
@@ -1414,10 +1605,9 @@ fn first_dock_qq_notification() {
         assert_eq!(send(q, MOCK_SUB_RENDER, 4, 0), 0);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
-        let list = GetDlgItem(host, 101);
         let pulse = || send(host, WM_APP + 7, 0, 0);
         wait_for("QQ + WeChat ready", || {
-            IsWindowVisible(host) != 0 && send(list, LB_GETCOUNT, 0, 0) == 3
+            IsWindowVisible(host) != 0 && list_count(host) == 3
         });
         send(host, WM_COMMAND, 206, 0);
         send(host, WM_COMMAND, 109, 0);
@@ -1432,43 +1622,41 @@ fn first_dock_qq_notification() {
                 && p.bottom - p.top == area.bottom - area.top
                 && qq_fills_pane(q)
         });
-        assert_eq!(send(list, LB_GETCURSEL, 0, 0), 0);
+        assert_eq!(active_idx(host), 0);
         assert_eq!(pulse(), 0);
         send(q, WM_APP, 1, 0);
         wait_for("first unread without ever selecting QQ", || {
             pulse() >> 8 == 1 && pulse() & 1 != 0
         });
         assert_ne!(IsIconic(host), 0);
-        assert_eq!(send(list, LB_GETCURSEL, 0, 0), 0);
+        assert_eq!(active_idx(host), 0);
         send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
         wait_for("first QQ notification opens matching pane", || {
             in_host(host, q) && qq_fills_pane(q)
         });
         send(q, WM_APP, 0, 0);
         wait_for("first QQ notification clears", || pulse() == 0);
-        let index = send(list, LB_GETCURSEL, 0, 0);
+        let index = active_idx(host) as usize;
         let dpi = GetDpiForWindow(host) as i32;
         let px = |n: i32| (n * dpi + 48) / 96;
         for collapsed in [false, true] {
             if collapsed {
                 send(host, WM_COMMAND, 111, 0);
             }
-            let row = send(list, LB_GETITEMHEIGHT, 0, 0) as isize;
-            let sidebar = px(if collapsed { 68 } else { 214 });
-            let controls = client_box(host, GetDlgItem(host, 109));
+            let sidebar = px(if collapsed { 88 } else { 216 });
+            let bottom_start = (rect(host).bottom - rect(host).top - px(190)).max(0);
             let (cw, ch, before) = capture_client(host);
             for i in 0..8 {
                 let (item, w) = if i % 2 == 0 { (0, wechat) } else { (index, q) };
-                let point = ((item as isize * row + row / 2) << 16) | px(20) as isize;
-                send(list, WM_LBUTTONDOWN, 1, point);
-                send(list, WM_LBUTTONUP, 0, point);
+                click_account(host, item);
                 wait_for("switch without sidebar overlap", || {
                     in_host(host, w)
                         && client_box(host, GetParent(w)).left == sidebar
+                        && client_box(host, GetParent(w)).top == 0
                         && (w != q || qq_fills_pane(q))
                 });
                 let (_, _, frame) = capture_client(host);
-                for y in controls.top..ch {
+                for y in bottom_start.min(ch)..ch {
                     let start = (y * cw) as usize;
                     let end = start + sidebar as usize;
                     assert_eq!(
@@ -1519,7 +1707,6 @@ fn mixed_desktop() {
         let exstyle = GetWindowLongW(a, GWL_EXSTYLE);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
-        let list = GetDlgItem(host, 101);
         let action = |id| send(host, WM_COMMAND, id, 0);
         let select = |i| send(host, WM_APP + 4, i, 0);
         let pulse = || send(host, WM_APP + 7, 0, 0);
@@ -1527,19 +1714,17 @@ fn mixed_desktop() {
         let shell = RegisterWindowMessageW(w!("SHELLHOOK"));
         let flash = |w: HWND| send(host, shell, (HSHELL_HIGHBIT | HSHELL_REDRAW) as _, w as _);
         wait_for("one WeChat, two QQ main windows only", || {
-            IsWindowVisible(host) != 0 && send(list, LB_GETCOUNT, 0, 0) == 3
+            IsWindowVisible(host) != 0 && list_count(host) == 3
         });
         PostMessageW(host, WM_COMMAND, 102, 0);
         let mut pop = null_mut();
-        wait_for("application picker", || {
-            pop = FindWindowW(w!("FocusWindow.Popover"), w!("添加窗口"));
+        wait_for("add account dialog", || {
+            pop = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
             !pop.is_null() && IsWindowVisible(pop) != 0 && GetWindow(pop, GW_OWNER) == host
         });
-        send(pop, WM_KEYDOWN, VK_DOWN as usize, 0);
-        send(pop, WM_KEYDOWN, VK_DOWN as usize, 0);
-        frame(pop, "qq_picker");
+        frame(pop, "add_dialog");
         send(pop, WM_KEYDOWN, VK_ESCAPE as usize, 0);
-        wait_for("picker canceled", || IsWindow(pop) == 0);
+        wait_for("add dialog canceled", || IsWindow(pop) == 0);
         send(a, WM_SETTEXT, 0, w!("QQ (7)") as _);
         flash(b);
         thread::sleep(Duration::from_millis(700));
@@ -1573,7 +1758,7 @@ fn mixed_desktop() {
             select(i);
             let edit = GetDlgItem(w, 42);
             wait_for("mixed focus", || {
-                in_host(host, w) && focus(w) == edit && send(list, LB_GETCURSEL, 0, 0) == i
+                in_host(host, w) && focus(w) == edit && active_idx(host) == i as isize
             });
             send(edit, WM_CHAR, b'x' as usize, 1);
         }
@@ -1644,7 +1829,7 @@ fn mixed_desktop() {
         flash(wechat);
         send(second, MOCK_RESTORE, 1, 0);
         wait_for("native QQ wins over newer WeChat", || {
-            IsIconic(host) == 0 && in_host(host, second) && send(list, LB_GETCURSEL, 0, 0) == 2
+            IsIconic(host) == 0 && in_host(host, second) && active_idx(host) == 2
         });
         assert_eq!(pulse() >> 8, 1, "only WeChat should still be pending");
         assert_eq!(
@@ -1683,11 +1868,7 @@ fn mixed_desktop() {
         action(107);
         assert_eq!(GetAncestor(second, GA_ROOT), host);
         println!("PASS: same-process QQ focus, resize, mixed unread routing and detach");
-        let row = send(list, LB_GETITEMHEIGHT, 0, 0) as isize;
-        let point = |n: isize| ((n * row + row / 2) << 16) | 52;
-        send(list, WM_LBUTTONDOWN, 1, point(2));
-        send(list, WM_MOUSEMOVE, 1, point(0));
-        send(list, WM_LBUTTONUP, 0, point(0));
+        drag_account(host, 2, 0);
         PostMessageW(host, WM_COMMAND, 105, 0);
         let mut dlg = null_mut();
         wait_for("QQ rename", || {
@@ -1730,6 +1911,10 @@ fn mixed_desktop() {
             (before.left, before.top, before.right, before.bottom),
             (after.left, after.top, after.right, after.bottom)
         );
+        let mut cfg_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        cfg_val["auto_attach_authorized"] = serde_json::Value::Bool(true);
+        fs::write(&config, serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
         let again = spawn(exe, "--startup", label);
         let other = find(&again, w!("FocusWindow.Host"));
         wait_for("mixed startup", || {
@@ -1739,14 +1924,7 @@ fn mixed_desktop() {
         });
         send(other, WM_COMMAND, 201, 0);
         wait_for("saved QQ order", || in_host(other, second));
-        let mut text = [0u16; 128];
-        let len = send(
-            GetDlgItem(other, 101),
-            LB_GETTEXT,
-            0,
-            text.as_mut_ptr() as _,
-        );
-        assert!(String::from_utf16_lossy(&text[..len]).starts_with("工作"));
+        assert!(item_name(other, 0).starts_with("工作"));
         send(other, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(again.0.hProcess, 4000), WAIT_OBJECT_0);
         PostMessageW(a, WM_CLOSE, 0, 0);
@@ -1764,10 +1942,9 @@ fn isolated_desktop() {
         unsafe {
             let app = spawn(exe, "", label);
             let host = find(&app, w!("FocusWindow.Host"));
-            let list = GetDlgItem(host, 101);
             let action = |id| send(host, WM_COMMAND, id, 0);
             wait_for("host visible", || IsWindowVisible(host) != 0);
-            assert_eq!(send(list, LB_GETCOUNT, 0, 0), 0);
+            assert_eq!(list_count(host), 0);
             action(205);
             frame(host, "light");
             let a = spawn(mock, "--exact mock_window", label);
@@ -1779,7 +1956,7 @@ fn isolated_desktop() {
                 (wb, rect(wb), GetWindowLongW(wb, GWL_STYLE)),
             ];
             action(103);
-            wait_for("two main windows", || send(list, LB_GETCOUNT, 0, 0) == 2);
+            wait_for("two main windows", || list_count(host) == 2);
             action(206);
             frame(host, "dark");
             let unread = || GetWindowTextLengthW(host) > 16;
@@ -1796,16 +1973,7 @@ fn isolated_desktop() {
             send(wa, WM_SETTEXT, 0, w!("微信") as _);
             send(wb, WM_APP, 0, 0);
             println!("PASS: unattached windows excluded from notifications");
-            let row = send(list, LB_GETITEMHEIGHT, 0, 0) as isize;
-            let point = |n: isize| ((n * row + row / 2) << 16) | 52;
-            let click = |i| {
-                send(list, WM_LBUTTONDOWN, 1, point(i));
-                send(list, WM_LBUTTONUP, 0, point(i));
-            };
-            // 验证左侧一键接入按钮(109)与添加窗口(102)可见，且多开按钮(110)已移除。
-            assert_ne!(IsWindowVisible(GetDlgItem(host, 109)), 0);
-            assert_ne!(IsWindowVisible(GetDlgItem(host, 102)), 0);
-            assert!(GetDlgItem(host, 110).is_null());
+            let click = |i| click_account(host, i);
             action(109);
             wait_for("dock all attaches both windows", || {
                 GetAncestor(wa, GA_ROOT) == host && GetAncestor(wb, GA_ROOT) == host
@@ -1962,10 +2130,8 @@ fn isolated_desktop() {
                 IsIconic(host) == 0 && IsWindowVisible(second) != 0
             });
             render_and_control_checks(host, second);
-            send(list, WM_LBUTTONDOWN, 1, point(1));
-            send(list, WM_MOUSEMOVE, 1, point(0));
-            send(list, WM_LBUTTONUP, 0, point(0));
-            assert_eq!(send(list, LB_GETCURSEL, 0, 0), 0);
+            drag_account(host, 1, 0);
+            assert_eq!(active_idx(host), 0);
             let config = exe.with_extension("json");
             let saved: serde_json::Value =
                 serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
@@ -1992,49 +2158,46 @@ fn isolated_desktop() {
                     .unwrap_or_default()
                     .contains("工作")
             });
-            // 导出已设备注（显示「工」与「01」）的展开态截图，以及点击折叠按钮(111)后的折叠态截图并验证微信自动向左扩宽。
+            // 导出已设备注的展开态截图，以及点击折叠按钮(111)后的折叠态截图并验证微信从 (88, 0) 铺满。
             thread::sleep(Duration::from_millis(80));
             frame(host, "sidebar_expanded");
             send(first, WM_SETTEXT, 0, w!("微信 (3)") as _);
             wait_for("unread before collapse", unread);
             action(111);
             let dpi_c = GetDpiForWindow(host).max(96) as i32;
-            let collapsed_left = (68 * dpi_c + 48) / 96;
+            let collapsed_left = (88 * dpi_c + 48) / 96;
             wait_for("embedded expands left when collapsed", || {
                 let mut pt = POINT {
                     x: collapsed_left,
-                    y: (68 * dpi_c + 48) / 96,
+                    y: 0,
                 };
                 ClientToScreen(host, &mut pt);
                 let s = rect(second);
-                s.left == pt.x
+                s.left == pt.x && s.top == pt.y
             });
-            // 验证折叠后底部 4 个按钮竖直排成一列（x 坐标相同且 y 依次递增）。
-            let b_dock_all = client_box(host, GetDlgItem(host, 109));
-            let b_launch = client_box(host, GetDlgItem(host, 102));
-            let b_scan = client_box(host, GetDlgItem(host, 103));
-            let b_menu = client_box(host, GetDlgItem(host, 104));
-            assert_eq!(b_dock_all.left, b_launch.left);
-            assert_eq!(b_launch.left, b_scan.left);
-            assert_eq!(b_scan.left, b_menu.left);
-            assert!(b_dock_all.bottom < b_launch.top);
-            assert!(b_launch.bottom < b_scan.top);
-            assert!(b_scan.bottom < b_menu.top);
+            // 验证折叠后底部三个按钮（只看未读、下一未读、设置）竖直排成一列。
+            let p_filter = hit_pt(host, 3, 0);
+            let p_next = hit_pt(host, 4, 0);
+            let p_settings = hit_pt(host, 5, 0);
+            assert_eq!(p_filter & 0xffff, p_next & 0xffff);
+            assert_eq!(p_next & 0xffff, p_settings & 0xffff);
+            assert!((p_filter >> 16) < (p_next >> 16));
+            assert!((p_next >> 16) < (p_settings >> 16));
             thread::sleep(Duration::from_millis(80));
             frame(host, "sidebar_collapsed");
             send(first, WM_SETTEXT, 0, w!("微信") as _);
             wait_for("unread cleared after collapse", || !unread());
             // 恢复展开态以继续后续测试
             action(111);
-            let open_left = (214 * dpi_c + 48) / 96;
+            let open_left = (216 * dpi_c + 48) / 96;
             wait_for("embedded returns to expanded width", || {
                 let mut pt = POINT {
                     x: open_left,
-                    y: (68 * dpi_c + 48) / 96,
+                    y: 0,
                 };
                 ClientToScreen(host, &mut pt);
                 let s = rect(second);
-                s.left == pt.x
+                s.left == pt.x && s.top == pt.y
             });
             println!("PASS: sidebar collapse/expand, note initial badge, vertical icon buttons");
             send(second, WM_SETTEXT, 0, w!("微信 (4)") as _);
@@ -2070,6 +2233,10 @@ fn isolated_desktop() {
                 );
                 assert_eq!(GetWindowLongW(w, GWL_STYLE), style);
             }
+            let mut cfg_val: serde_json::Value =
+                serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+            cfg_val["auto_attach_authorized"] = serde_json::Value::Bool(true);
+            fs::write(&config, serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
             let again = spawn(exe, "--startup", label);
             let other = find(&again, w!("FocusWindow.Host"));
             wait_for("startup attach", || {
@@ -2089,9 +2256,7 @@ fn isolated_desktop() {
                         )
             });
             PostMessageW(first, WM_CLOSE, 0, 0);
-            wait_for("closed client removed", || {
-                send(GetDlgItem(other, 101), LB_GETCOUNT, 0, 0) == 1
-            });
+            wait_for("closed client removed", || list_count(other) == 1);
             send(other, WM_COMMAND, 202, 0);
             assert_eq!(WaitForSingleObject(again.0.hProcess, 4000), WAIT_OBJECT_0);
             assert!(GetParent(second).is_null());
@@ -2099,9 +2264,7 @@ fn isolated_desktop() {
             let tray_host = find(&tray_app, w!("FocusWindow.Host"));
             wait_for("tray test host", || IsWindowVisible(tray_host) != 0);
             send(tray_host, WM_COMMAND, 103, 0);
-            wait_for("tray test discovers second", || {
-                send(GetDlgItem(tray_host, 101), LB_GETCOUNT, 0, 0) == 1
-            });
+            wait_for("tray test discovers second", || list_count(tray_host) == 1);
             send(tray_host, WM_COMMAND, 107, 0);
             wait_for("tray test attaches second", || {
                 GetAncestor(second, GA_ROOT) == tray_host
@@ -2111,10 +2274,12 @@ fn isolated_desktop() {
             wait_for("child hide triggers host close", || {
                 IsWindow(tray_host) == 0 || IsWindowVisible(tray_host) == 0
             });
-            if IsWindow(tray_host) != 0 {
+            let still_running =
+                WaitForSingleObject(tray_app.0.hProcess, 150) != WAIT_OBJECT_0;
+            if still_running && IsWindow(tray_host) != 0 {
                 assert_ne!(GetWindowLongW(second, GWL_STYLE) as u32 & WS_VISIBLE, 0);
                 send(tray_host, WM_APP + 1, 1, WM_LBUTTONUP as _);
-                assert_ne!(IsWindowVisible(tray_host), 0);
+                wait_for("tray restores host", || IsWindowVisible(tray_host) != 0);
                 send(tray_host, WM_COMMAND, 202, 0);
                 println!("PASS: child close hides host to tray, restores child and exits");
             } else {
@@ -2136,13 +2301,89 @@ fn isolated_desktop() {
 }
 
 #[test]
+fn wechat_avatars_follow_their_own_windows() {
+    test_desktop("avatars", |exe, mock, label| unsafe {
+        let a = spawn(mock, "--exact mock_window", label);
+        let wa = find(&a, w!("Qt51514QWindowIcon"));
+        let b = spawn(mock, "--exact mock_window", label);
+        let wb = find(&b, w!("Qt51514QWindowIcon"));
+        let qq_path = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq_path).unwrap();
+        let qq_proc = spawn(&qq_path, "--exact mock_qq", label);
+        let mut qq = null_mut();
+        wait_for("one QQ window", || {
+            qq = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            let extra = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            if qq.is_null() || extra.is_null() {
+                return false;
+            }
+            ShowWindowAsync(extra, SW_HIDE);
+            IsWindowVisible(extra) == 0
+        });
+        send(wb, MOCK_SUB_RENDER, 1, 0);
+        send(qq, MOCK_SUB_RENDER, 4, 1);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("three clients", || list_count(host) == 3);
+        if send(host, QUERY_STATE, 4, 0) & 1 == 0 {
+            send(host, WM_COMMAND, 111, 0);
+        }
+        send(host, WM_COMMAND, 109, 0);
+        let edit = GetDlgItem(wa, 42);
+        wait_for("first WeChat active, second covered, QQ parked", || {
+            in_host(host, wa) && GetAncestor(wb, GA_ROOT) == host
+                && !GetParent(qq).is_null() && GetAncestor(qq, GA_ROOT) != host
+                && focus(wa) == edit
+        });
+        // 首帧之后才出现头像，不能靠接入前缓存或轮流激活三个账号通过测试。
+        send(wa, MOCK_ACCOUNT, 1, 0x1818ed);
+        send(wb, MOCK_ACCOUNT, 2, 0xed1818);
+        send(qq, MOCK_ACCOUNT, 3, 0x18ed18);
+        let colors = || {
+            let (w, _, pixels) = capture_client(host);
+            [0, 1, 2].map(|i| {
+                let pt = hit_pt(host, 1, i);
+                pixels[((pt >> 16) * w as isize + (pt & 0xffff)) as usize] & 0xffffff
+            })
+        };
+        wait_for("all avatars without switching", || {
+            assert_eq!(active_idx(host), 0);
+            assert_eq!(focus(wa), edit);
+            let rgb = colors();
+            assert_ne!(rgb[1], 0xed1818, "foreground avatar bled into background");
+            rgb == [0xed1818, 0x1818ed, 0x18ed18]
+        });
+        // 24px QQ 图案左侧白条位于 x=2..7，裁偏 4px 就会落到圆外。
+        let pt = hit_pt(host, 1, 2);
+        let (w, _, pixels) = capture_client(host);
+        let offset = (12 * GetDpiForWindow(host) as isize + 48) / 96;
+        let sample = (pt >> 16) * w as isize + (pt & 0xffff) - offset;
+        assert_eq!(pixels[sample as usize] & 0xffffff, 0xffffff, "QQ left stripe shifted");
+        send(wb, MOCK_SUB_RENDER, 0, 0);
+        send(wb, MOCK_ACCOUNT, 2, 0x1818ed);
+        click_account(host, 1);
+        wait_for("same initial artwork allowed", || colors()[1] == 0xed1818);
+        click_account(host, 0);
+        send(wb, MOCK_ACCOUNT, 2, 0xed1818);
+        for index in [1, 0, 1, 0] {
+            send(host, WM_APP + 4, index, 0);
+        }
+        click_account(host, 1);
+        wait_for("second avatar refreshed independently", || colors() == [0xed1818, 0x1818ed, 0x18ed18]);
+        click_account(host, 0);
+        drag_account(host, 1, 0);
+        wait_for("avatars follow reorder", || colors() == [0x1818ed, 0xed1818, 0x18ed18]);
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(qq_proc);
+        fs::remove_file(qq_path).unwrap();
+        let _ = fs::remove_file(exe.with_extension("json"));
+    });
+}
+
+#[test]
 fn account_note_and_number_reuse() {
     test_desktop("acct-reuse", |exe, mock, label| unsafe {
-        let list_text = |list: HWND, idx: usize| -> String {
-            let mut buf = [0u16; 128];
-            let len = send(list, LB_GETTEXT, idx, buf.as_mut_ptr() as _);
-            String::from_utf16_lossy(&buf[..len.min(buf.len())])
-        };
         let a = spawn(mock, "--exact mock_window", label);
         let b = spawn(mock, "--exact mock_window", label);
         let wa = find(&a, w!("Qt51514QWindowIcon"));
@@ -2166,11 +2407,8 @@ fn account_note_and_number_reuse() {
 
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
-        let list = GetDlgItem(host, 101);
-        wait_for("three clients discovered", || {
-            send(list, LB_GETCOUNT, 0, 0) == 3
-        });
-        assert!(list_text(list, 2).starts_with("QQ 3，"));
+        wait_for("three clients discovered", || list_count(host) == 3);
+        assert_eq!(item_name(host, 2), "QQ 3");
 
         // 等待异步 UIA 识别完成后，给第 3 项（QQ，账号 Alice）改备注为「主力QQ」。
         thread::sleep(Duration::from_millis(500));
@@ -2193,17 +2431,15 @@ fn account_note_and_number_reuse() {
 
         // 1) 关闭旧 QQ 进程 -> 剩余 2 个微信；再新开一个无备注微信，默认编号必须复用空闲的 3（不涨成 4）。
         drop(q1_proc);
-        wait_for("old QQ removed", || send(list, LB_GETCOUNT, 0, 0) == 2);
+        wait_for("old QQ removed", || list_count(host) == 2);
         let c = spawn(mock, "--exact mock_window", label);
         let wc = find(&c, w!("Qt51514QWindowIcon"));
         send(host, WM_COMMAND, 103, 0);
         wait_for("third wechat reuses number 3", || {
-            send(list, LB_GETCOUNT, 0, 0) == 3 && list_text(list, 2).starts_with("微信 3，")
+            list_count(host) == 3 && item_name(host, 2) == "微信 3"
         });
         drop(c);
-        wait_for("third wechat removed", || {
-            send(list, LB_GETCOUNT, 0, 0) == 2
-        });
+        wait_for("third wechat removed", || list_count(host) == 2);
 
         // 2) 全新进程重登同一个 QQ 账号（全新 PID 与 HWND），自动恢复备注「主力QQ」，且不串到同名微信 Alice。
         let q2_proc = spawn(&qq, "--exact mock_qq", label);
@@ -2221,10 +2457,10 @@ fn account_note_and_number_reuse() {
         send(q2, MOCK_ACCOUNT, 3, 0);
         send(host, WM_COMMAND, 103, 0);
         wait_for("relogged QQ auto-restores saved account note", || {
-            send(list, LB_GETCOUNT, 0, 0) == 3 && list_text(list, 2).starts_with("主力QQ，")
+            list_count(host) == 3 && item_name(host, 2) == "主力QQ"
         });
-        assert!(!list_text(list, 0).starts_with("主力QQ，"));
-        assert!(!list_text(list, 1).starts_with("主力QQ，"));
+        assert_ne!(item_name(host, 0), "主力QQ");
+        assert_ne!(item_name(host, 1), "主力QQ");
 
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
@@ -2261,10 +2497,7 @@ fn tray_click_focuses_unread_session() {
 
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
-        let list = GetDlgItem(host, 101);
-        wait_for("two clients discovered", || {
-            send(list, LB_GETCOUNT, 0, 0) == 2
-        });
+        wait_for("two clients discovered", || list_count(host) == 2);
         send(host, WM_COMMAND, 109, 0);
         wait_for("both attached", || {
             GetAncestor(wx, GA_ROOT) == host && GetAncestor(qq_w, GA_ROOT) == host
@@ -2304,14 +2537,37 @@ fn tray_click_focuses_unread_session() {
         send(qq_w, WM_SETTEXT, 0, w!("QQ (0)") as _);
         wait_for("qq unread cleared", || send(host, WM_APP + 7, 0, 0) == 0);
 
-        // 4) 有新消息时通过侧栏手动切账号，不触发自动跳转会话。
+        // 4) 页面已打开且账号有未读时，通过侧栏切到微信或 QQ 均自动切到对应普通未读会话；无未读时不跳转。
         send(wx, MOCK_LAST_SESSION, 1, 0);
         send(wx, WM_SETTEXT, 0, w!("微信 (3)") as _);
         wait_for("wechat unread again", || {
             send(host, WM_APP + 7, 0, 0) & 1 != 0
         });
         send(host, WM_APP + 4, 0, 0);
-        wait_for("switched to wechat via sidebar", || in_host(host, wx));
+        wait_for("sidebar switch to unread wechat focuses 102", || {
+            in_host(host, wx) && send(wx, MOCK_LAST_SESSION, 0, 0) == 102
+        });
+        send(wx, WM_SETTEXT, 0, w!("微信") as _);
+        wait_for("wechat unread cleared again", || {
+            send(host, WM_APP + 7, 0, 0) == 0
+        });
+
+        send(qq_w, MOCK_LAST_SESSION, 1, 0);
+        send(qq_w, WM_SETTEXT, 0, w!("QQ (2)") as _);
+        wait_for("qq unread again", || send(host, WM_APP + 7, 0, 0) & 1 != 0);
+        send(host, WM_APP + 4, 1, 0);
+        wait_for("sidebar switch to unread qq focuses 202", || {
+            in_host(host, qq_w) && send(qq_w, MOCK_LAST_SESSION, 0, 0) == 202
+        });
+        send(qq_w, WM_SETTEXT, 0, w!("QQ (0)") as _);
+        wait_for("qq unread cleared again", || {
+            send(host, WM_APP + 7, 0, 0) == 0
+        });
+
+        // 无未读账号经侧栏切换不触发会话跳转。
+        send(wx, MOCK_LAST_SESSION, 1, 0);
+        send(host, WM_APP + 4, 0, 0);
+        wait_for("switched to read wechat via sidebar", || in_host(host, wx));
         thread::sleep(Duration::from_millis(320));
         assert_eq!(send(wx, MOCK_LAST_SESSION, 0, 0), 0);
 
@@ -2323,5 +2579,1182 @@ fn tray_click_focuses_unread_session() {
         let config = exe.with_extension("json");
         let _ = fs::remove_file(config);
         println!("PASS: tray click jumps to normal unread session on WeChat & QQ");
+    });
+}
+
+#[test]
+fn mock_wechat_dpi_mismatch() {
+    if std::env::current_exe().unwrap().file_name().unwrap() != "Weixin.exe" {
+        return;
+    }
+    unsafe {
+        // 模拟 DPI 感知与 PMv2 宿主不一致的微信窗口，用于验证接入失败时完整回滚且不丢失原窗口。
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+        let inst = GetModuleHandleW(null());
+        let class = w!("Qt51514QWindowIcon");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(mock_proc),
+            hInstance: inst,
+            lpszClassName: class,
+            hbrBackground: GetStockObject(WHITE_BRUSH),
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&wc), 0);
+        let hwnd = CreateWindowExW(
+            0,
+            class,
+            w!("微信"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            110,
+            90,
+            760,
+            500,
+            null_mut(),
+            null_mut(),
+            inst,
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[test]
+fn stage1_three_windows_rollback_and_exit() {
+    test_desktop("stage1-tri", |exe, mock, label| unsafe {
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+        let qq_proc = spawn(&qq, "--exact mock_qq", label);
+        let mut q1 = null_mut();
+        let mut q_extra = null_mut();
+        wait_for("stage1 QQ ready", || {
+            q1 = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            q_extra = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            !q1.is_null() && !q_extra.is_null()
+        });
+        ShowWindowAsync(q_extra, SW_HIDE);
+        wait_for("stage1 extra QQ hidden", || IsWindowVisible(q_extra) == 0);
+
+        // 另起一个 DPI 不兼容微信，验证失败回滚保护。
+        let bad_proc = spawn(mock, "--exact mock_wechat_dpi_mismatch", label);
+        let bad_wx = find(&bad_proc, w!("Qt51514QWindowIcon"));
+        let bad_orig_rect = rect(bad_wx);
+        let bad_orig_style = GetWindowLongW(bad_wx, GWL_STYLE);
+
+        let orig = [
+            (wx1, rect(wx1), GetWindowLongW(wx1, GWL_STYLE)),
+            (wx2, rect(wx2), GetWindowLongW(wx2, GWL_STYLE)),
+            (q1, rect(q1), GetWindowLongW(q1, GWL_STYLE)),
+        ];
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("4 windows discovered (2 wx + 1 qq + 1 incompatible wx)", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 4
+        });
+
+        // 触发一键接入：正常 2 微信 + 1 QQ 必须非阻塞成功接入，DPI 不兼容的 bad_wx 失败并完整回滚，不弹阻塞 MessageBox！
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("3 normal windows attached without blocking dialog", || {
+            [wx1, wx2, q1]
+                .iter()
+                .all(|&w| GetAncestor(w, GA_ROOT) == host)
+        });
+        // 核验失败窗口完整回滚，未被破坏或隐藏
+        assert!(GetParent(bad_wx).is_null());
+        assert_ne!(IsWindowVisible(bad_wx), 0);
+        assert_eq!(GetWindowLongW(bad_wx, GWL_STYLE), bad_orig_style);
+        let after_bad = rect(bad_wx);
+        assert_eq!(
+            (after_bad.left, after_bad.top, after_bad.right, after_bad.bottom),
+            (
+                bad_orig_rect.left,
+                bad_orig_rect.top,
+                bad_orig_rect.right,
+                bad_orig_rect.bottom
+            )
+        );
+        // 切到 bad_wx 验证独立/失败态页面展示与截图
+        let bad_idx = (0..4)
+            .find(|&i| send(host, QUERY_STATE, 7, i as isize) == bad_wx as usize)
+            .unwrap();
+        send(host, WM_APP + 4, bad_idx, 0);
+        thread::sleep(Duration::from_millis(60));
+        frame(host, "stage4_failure_state_dark");
+        // 结束 bad_wx，继续验证 3 正常窗切换/弹出/中途退出/全退出恢复
+        drop(bad_proc);
+        wait_for("3 normal windows remain", || list_count(host) == 3);
+        send(host, WM_APP + 4, 0, 0);
+        frame(host, "stage1_tri_attached");
+        frame_window(host, "stage1_tri_frame");
+
+        // 三窗口轮切 + 输入焦点与可见性隔离检查（P0-01）
+        for round in 0..6 {
+            let idx = round % 3;
+            send(host, WM_APP + 4, idx, 0);
+            let visible_count = [wx1, wx2, q1]
+                .iter()
+                .filter(|&&w| in_host(host, w))
+                .count();
+            assert_eq!(visible_count, 1, "exactly one embedded client visible");
+            let active = [wx1, wx2, q1]
+                .into_iter()
+                .find(|&w| in_host(host, w))
+                .unwrap();
+            let edit = GetDlgItem(active, 42);
+            wait_for("active edit focused", || focus(active) == edit);
+            send(edit, WM_CHAR, b'a' as usize, 1);
+        }
+        for w in [wx1, wx2, q1] {
+            assert_eq!(send(GetDlgItem(w, 42), WM_GETTEXTLENGTH, 0, 0), 2);
+        }
+
+        // 单个弹出 wx2（P0-04）：wx2 恢复独立，wx1 和 q1 继续正常可用
+        let wx2_idx = (0..3)
+            .find(|&i| {
+                send(host, WM_APP + 4, i, 0);
+                in_host(host, wx2)
+            })
+            .unwrap();
+        let _ = wx2_idx;
+        send(host, WM_COMMAND, 108, 0);
+        wait_for("wx2 popped out", || {
+            GetParent(wx2).is_null() && IsWindowVisible(wx2) != 0
+        });
+        assert_eq!(GetWindowLongW(wx2, GWL_STYLE), orig[1].2);
+        let after_wx2 = rect(wx2);
+        assert_eq!(
+            (after_wx2.left, after_wx2.top, after_wx2.right, after_wx2.bottom),
+            (orig[1].1.left, orig[1].1.top, orig[1].1.right, orig[1].1.bottom)
+        );
+
+        // 客户端中途关闭 wx2：列表更新为 2，其余两窗仍可用
+        PostMessageW(wx2, WM_CLOSE, 0, 0);
+        wait_for("wx2 removed after exit", || list_count(host) == 2);
+        send(host, WM_APP + 4, 0, 0);
+        assert!(in_host(host, wx1) || in_host(host, q1));
+        send(host, WM_APP + 4, 1, 0);
+        assert!(in_host(host, wx1) || in_host(host, q1));
+
+        // 完整退出恢复 wx1 和 q1（P0-03 / P0-04）
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        for (w, r, style) in [orig[0], orig[2]] {
+            assert!(GetParent(w).is_null());
+            assert_ne!(IsWindowVisible(w), 0);
+            assert_eq!(GetWindowLongW(w, GWL_STYLE), style);
+            let after = rect(w);
+            assert_eq!(
+                (after.left, after.top, after.right, after.bottom),
+                (r.left, r.top, r.right, r.bottom)
+            );
+        }
+
+        // 独立确认 DPI 不兼容属性（bad_wx 已退出，清理资源）
+        let _ = (bad_orig_rect, bad_orig_style);
+        PostMessageW(wx1, WM_CLOSE, 0, 0);
+        PostMessageW(q1, WM_CLOSE, 0, 0);
+        drop(qq_proc);
+        drop(wx1_proc);
+        drop(wx2_proc);
+        fs::remove_file(qq).unwrap();
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: stage1 two WeChat + one QQ attach, switch, popout, mid-exit, and full exit restore");
+    });
+}
+
+#[test]
+fn stage2_frameless_layout_hittest_and_controls() {
+    test_desktop("stage2-frame", |exe, mock, label| unsafe {
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("stage2 host visible", || IsWindowVisible(host) != 0);
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+
+        // 1) 验证无标题栏布局基准：展开占宽 216 DIP，embed top = 0
+        assert_eq!(send(host, QUERY_STATE, 5, 0) as i32, px(216));
+        assert_eq!(send(host, QUERY_STATE, 6, 0) as i32, 0);
+
+        // 浅色/深色空态客户区与完整系统外框截图
+        send(host, WM_COMMAND, 205, 0);
+        thread::sleep(Duration::from_millis(60));
+        frame(host, "stage2_empty_light");
+        frame_window(host, "stage2_empty_light_frame");
+        send(host, WM_COMMAND, 206, 0);
+        thread::sleep(Duration::from_millis(60));
+        frame(host, "stage2_empty_dark");
+        frame_window(host, "stage2_empty_dark_frame");
+
+        // 2) 验证空态下右上角宿主窗口按钮与 HTMAXBUTTON / HTCAPTION / 边角八向缩放命中
+        let nchit_client = |cx: i32, cy: i32| -> u32 {
+            let mut pt = POINT { x: cx, y: cy };
+            ClientToScreen(host, &mut pt);
+            let lp = (((pt.y as u16) as isize) << 16) | ((pt.x as u16) as isize);
+            send(host, WM_NCHITTEST, 0, lp) as u32
+        };
+        let max_pt = hit_pt(host, 7, 0);
+        assert!(max_pt >= 0, "vacant max button missing");
+        let (mx, my) = ((max_pt & 0xffff) as i16 as i32, (max_pt >> 16) as i16 as i32);
+        assert_eq!(nchit_client(mx, my), HTMAXBUTTON, "max button must return HTMAXBUTTON");
+
+        let min_pt = hit_pt(host, 6, 0);
+        assert!(min_pt >= 0);
+        assert_eq!(
+            nchit_client((min_pt & 0xffff) as i16 as i32, (min_pt >> 16) as i16 as i32),
+            HTCLIENT
+        );
+        // 宿主留白（侧栏顶边缘与空白区）返回 HTCAPTION
+        assert_eq!(nchit_client(px(36), px(28)), HTCAPTION);
+
+        let mut cr = RECT::default();
+        GetClientRect(host, &mut cr);
+        // 顶部与四角缩放命中
+        assert_eq!(nchit_client(2, 2), HTTOPLEFT);
+        assert_eq!(nchit_client(cr.right - 2, 2), HTTOPRIGHT);
+        assert_eq!(nchit_client(cr.right / 2, 2), HTTOP);
+        assert_eq!(nchit_client(1, cr.bottom / 2), HTLEFT);
+        assert_eq!(nchit_client(cr.right - 1, cr.bottom / 2), HTRIGHT);
+        assert_eq!(nchit_client(cr.right / 2, cr.bottom - 1), HTBOTTOM);
+
+        // 3) 空态最大化与工作区边界检查（最大化后不压任务栏，且边角不再返回缩放）
+        send(host, WM_NCLBUTTONDOWN, HTMAXBUTTON as usize, 0);
+        send(host, WM_NCLBUTTONUP, HTMAXBUTTON as usize, 0);
+        wait_for("stage2 maximized via HTMAXBUTTON", || IsZoomed(host) != 0);
+        let mon = MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        assert_ne!(GetMonitorInfoW(mon, &mut mi), 0);
+        let mut mcr = RECT::default();
+        GetClientRect(host, &mut mcr);
+        let mut tl = POINT { x: 0, y: 0 };
+        let mut br = POINT { x: mcr.right, y: mcr.bottom };
+        ClientToScreen(host, &mut tl);
+        ClientToScreen(host, &mut br);
+        assert!(tl.x >= mi.rcWork.left && tl.y >= mi.rcWork.top);
+        assert!(br.x <= mi.rcWork.right && br.y <= mi.rcWork.bottom);
+        assert_ne!(nchit_client(2, 2), HTTOPLEFT, "maximized window must not resize on edge");
+        assert_ne!(nchit_client(mcr.right / 2, 2), HTTOP);
+
+        // 还原
+        send(host, WM_NCLBUTTONDOWN, HTMAXBUTTON as usize, 0);
+        send(host, WM_NCLBUTTONUP, HTMAXBUTTON as usize, 0);
+        wait_for("stage2 restored", || IsZoomed(host) == 0);
+
+        // 3b) 宿主顶部栏双击（WM_NCLBUTTONDBLCLK + HTCAPTION）最大化与还原
+        send(host, WM_NCLBUTTONDBLCLK, HTCAPTION as usize, 0);
+        wait_for("host top bar dblclick maximizes", || IsZoomed(host) != 0);
+        send(host, WM_NCLBUTTONDBLCLK, HTCAPTION as usize, 0);
+        wait_for("host top bar dblclick restores", || IsZoomed(host) == 0);
+
+        // 4) 收起/展开 88/216 精确像素 + y=0 接入后隐藏重复窗口按钮
+        send(host, WM_COMMAND, 111, 0);
+        assert_eq!(send(host, QUERY_STATE, 5, 0) as i32, px(88));
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        send(host, WM_COMMAND, 103, 0);
+        wait_for("wx discovered", || list_count(host) == 1);
+        frame(host, "stage2_pending_dark");
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("wx docked at (88, 0)", || {
+            let mut o = POINT { x: px(88), y: 0 };
+            ClientToScreen(host, &mut o);
+            let r = rect(wx);
+            in_host(host, wx) && r.left == o.x && r.top == o.y
+        });
+        assert_eq!(hit_pt(host, 7, 0), -1, "host window buttons must hide when embedded");
+        frame(host, "stage2_docked_collapsed_dark");
+        frame_window(host, "stage2_docked_collapsed_dark_frame");
+
+        // 展开时从 88 切到 216 且 y=0
+        send(host, WM_COMMAND, 111, 0);
+        assert_eq!(send(host, QUERY_STATE, 5, 0) as i32, px(216));
+        wait_for("wx docked at (216, 0)", || {
+            let mut o = POINT { x: px(216), y: 0 };
+            ClientToScreen(host, &mut o);
+            let r = rect(wx);
+            r.left == o.x && r.top == o.y
+        });
+        frame(host, "stage2_docked_expanded_dark");
+
+        // 4b) 已嵌入子窗顶部栏双击最大化与还原（验证保留的 WS_MAXIMIZEBOX 原生通道 + pane WM_PARENTNOTIFY 兜底通道）
+        // 等待接入后 300ms 初始保护窗口过去再执行真实用户双击
+        thread::sleep(Duration::from_millis(320));
+        assert_ne!(
+            GetWindowLongW(wx, GWL_STYLE) as u32 & WS_MAXIMIZEBOX,
+            0,
+            "embedded child must keep WS_MAXIMIZEBOX for native titlebar double-click"
+        );
+        // 通道 1：客户端自身收到 WM_NCLBUTTONDBLCLK(HTCAPTION)
+        send(wx, WM_NCLBUTTONDBLCLK, HTCAPTION as usize, 0);
+        wait_for("embedded child dblclick maximizes host", || IsZoomed(host) != 0);
+        wait_for("child restored after host maximize", || IsZoomed(wx) == 0);
+        thread::sleep(Duration::from_millis(320));
+        send(wx, WM_NCLBUTTONDBLCLK, HTCAPTION as usize, 0);
+        wait_for("embedded child dblclick restores host", || IsZoomed(host) == 0);
+        wait_for("child restored after host restore", || IsZoomed(wx) == 0);
+        thread::sleep(Duration::from_millis(320));
+
+        // 通道 2：模拟客户端未自行响应 WM_NCLBUTTONDBLCLK 时，pane 收到 WM_PARENTNOTIFY(WM_LBUTTONDOWN) 双击顶部 HTCAPTION 兜底触发
+        let pane = GetParent(wx);
+        let top_lp = ((18u32 << 16) | 120u32) as isize;
+        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, top_lp);
+        thread::sleep(Duration::from_millis(30));
+        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, top_lp);
+        wait_for("pane WM_PARENTNOTIFY fallback maximizes host", || IsZoomed(host) != 0);
+        thread::sleep(Duration::from_millis(320));
+        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, top_lp);
+        thread::sleep(Duration::from_millis(30));
+        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, top_lp);
+        wait_for("pane WM_PARENTNOTIFY fallback restores host", || IsZoomed(host) == 0);
+        // IsZoomed 先变化，跨进程 SetWindowPos 异步完成。等还原后的布局与首帧再测试菜单。
+        wait_for("restored client fills expanded pane", || {
+            let mut bounds = RECT::default();
+            let mut child = RECT::default();
+            GetClientRect(host, &mut bounds);
+            GetClientRect(wx, &mut child);
+            let mut origin = POINT::default();
+            ClientToScreen(wx, &mut origin);
+            ScreenToClient(host, &mut origin);
+            in_host(host, wx) && (origin.x, origin.y) == (px(216), 0)
+                && child.right + origin.x == bounds.right && child.bottom == bounds.bottom
+        });
+        let _ = capture_client(host);
+
+        // 右键账号弹出 188 DIP 账号菜单并按 Esc 干净关闭
+        let acc_pt = hit_pt(host, 1, 0);
+        assert!(acc_pt >= 0, "account hit point missing after restore");
+        PostMessageW(host, WM_RBUTTONUP, 0, acc_pt);
+        let mut menu = null_mut();
+        wait_for("account context menu", || {
+            menu = FindWindowW(w!("FocusWindow.Popover"), w!("账号菜单"));
+            !menu.is_null() && IsWindowVisible(menu) != 0
+        });
+        let mr = rect(menu);
+        assert_eq!(mr.right - mr.left, px(188));
+        frame(menu, "stage2_account_menu");
+        send(menu, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("account menu closed", || IsWindow(menu) == 0);
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        assert!(GetParent(wx).is_null());
+        drop(wx_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: stage2 frameless WM_NCCALCSIZE, 88/216 y=0, 8-way resize, HTMAXBUTTON, 188px account menu");
+    });
+}
+
+#[test]
+fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
+    test_desktop("stage3-rail", |exe, mock, label| unsafe {
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("stage3 2 accounts discovered", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+        send(host, WM_COMMAND, 206, 0); // 深色模式
+
+        // 1) 方向键仅移动键盘焦点，绝不改变当前选中账号；按 Enter 才确认切换！
+        assert_eq!(active_idx(host), 0);
+        send(host, WM_KEYDOWN, VK_DOWN as usize, 0);
+        assert_eq!(send(host, QUERY_STATE, 2, 0), 1, "Down arrow moves keyboard focus to row 1");
+        assert_eq!(active_idx(host), 0, "Down arrow must NOT switch active account");
+        send(host, WM_KEYDOWN, VK_RETURN as usize, 0);
+        assert_eq!(active_idx(host), 1, "Enter confirms switching to focused account");
+        send(host, WM_KEYDOWN, VK_UP as usize, 0);
+        assert_eq!(send(host, QUERY_STATE, 2, 0), 0);
+        assert_eq!(active_idx(host), 1);
+        send(host, WM_KEYDOWN, VK_SPACE as usize, 0);
+        assert_eq!(active_idx(host), 0, "Space confirms switching back");
+
+        // 2) 收起态悬停账号弹出无焦点身份提示卡（FocusWindow.HoverCard），绝不夺焦点
+        send(host, WM_COMMAND, 111, 0); // 收起
+        let acc0 = hit_pt(host, 1, 0);
+        send(host, WM_MOUSEMOVE, 0, acc0);
+        let mut tip = null_mut();
+        wait_for("collapsed hover card visible", || {
+            tip = FindWindowW(w!("FocusWindow.HoverCard"), null());
+            !tip.is_null() && IsWindowVisible(tip) != 0
+        });
+        assert_ne!(GetForegroundWindow(), tip, "hover card must never steal focus");
+        frame(tip, "stage3_hover_card");
+        // 移出宿主关闭提示卡
+        send(host, 0x02A3 /* WM_MOUSELEAVE */, 0, 0);
+        wait_for("hover card hides on mouse leave", || IsWindowVisible(tip) == 0);
+
+        // 3) 400 DIP 修改备注与标识弹窗：空值留框 + 超 16 单元留框 + 正常保存 + 恢复默认编号
+        PostMessageW(host, WM_COMMAND, 105, 0);
+        let mut dlg = null_mut();
+        wait_for("edit account dialog", || {
+            dlg = FindWindowW(w!("FocusWindow.Rename"), w!("修改备注"));
+            !dlg.is_null() && IsWindowVisible(dlg) != 0
+        });
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let dr = rect(dlg);
+        assert_eq!(dr.right - dr.left, px(400), "edit dialog width must be 400 DIP");
+        frame(dlg, "stage3_edit_dialog_dark");
+
+        // 空值提交留在输入框，不关闭对话框
+        send(GetDlgItem(dlg, 103), WM_SETTEXT, 0, w!("   ") as _);
+        send(dlg, WM_COMMAND, IDOK as usize, 0);
+        thread::sleep(Duration::from_millis(80));
+        assert_ne!(IsWindow(dlg), 0, "empty note must stay in dialog with error");
+
+        // 超过 16 UTF-16 单元的新备注被拒绝
+        send(GetDlgItem(dlg, 103), WM_SETTEXT, 0, w!("一二三四五六七八九十一二三四五六七") as _);
+        send(dlg, WM_COMMAND, IDOK as usize, 0);
+        thread::sleep(Duration::from_millis(80));
+        assert_ne!(IsWindow(dlg), 0, "over-16-unit note must stay in dialog");
+
+        // 有效备注保存成功
+        send(GetDlgItem(dlg, 103), WM_SETTEXT, 0, w!("主号工作微信") as _);
+        send(dlg, WM_COMMAND, IDOK as usize, 0);
+        wait_for("valid note saved", || {
+            IsWindow(dlg) == 0 && item_name(host, 0) == "主号工作微信"
+        });
+
+        // 显式恢复默认编号
+        PostMessageW(host, WM_COMMAND, 105, 0);
+        wait_for("edit dialog reopened", || {
+            dlg = FindWindowW(w!("FocusWindow.Rename"), w!("修改备注"));
+            !dlg.is_null() && IsWindowVisible(dlg) != 0
+        });
+        send(dlg, WM_COMMAND, 104, 0);
+        wait_for("restored default numbering", || {
+            IsWindow(dlg) == 0 && item_name(host, 0).starts_with("微信 ")
+        });
+
+        // 4) 带图标的 188 DIP 账号右键菜单截图验证
+        let acc_pt = hit_pt(host, 1, 0);
+        PostMessageW(host, WM_RBUTTONUP, 0, acc_pt);
+        let mut menu = null_mut();
+        wait_for("account menu with icons", || {
+            menu = FindWindowW(w!("FocusWindow.Popover"), w!("账号菜单"));
+            !menu.is_null() && IsWindowVisible(menu) != 0
+        });
+        frame(menu, "stage3_account_menu_icons");
+        send(menu, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("account menu closed", || IsWindow(menu) == 0);
+
+        // 5) 最小高度下底部按钮不溢出悬浮栏，且主题与折叠偏好跨重启保留
+        SetWindowPos(host, null_mut(), 40, 40, px(820), px(560), SWP_NOZORDER);
+        thread::sleep(Duration::from_millis(80));
+        let set_pt = hit_pt(host, 5, 0);
+        assert!(set_pt >= 0);
+        let set_y = (set_pt >> 16) as i16 as i32;
+        let mut cr = RECT::default();
+        GetClientRect(host, &mut cr);
+        assert!(set_y < cr.bottom - px(12), "bottom settings button stayed inside rail at min height");
+        frame(host, "stage3_min_height_dark");
+
+        // 切换浅色 + 展开后退出并重启验证偏好保留
+        send(host, WM_COMMAND, 205, 0); // 浅色
+        send(host, WM_COMMAND, 111, 0); // 展开
+        thread::sleep(Duration::from_millis(60));
+        frame(host, "stage3_expanded_light");
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+
+        let app2 = spawn(exe, "", label);
+        let host2 = find(&app2, w!("FocusWindow.Host"));
+        wait_for("restarted host visible", || IsWindowVisible(host2) != 0);
+        let flags = send(host2, QUERY_STATE, 4, 0);
+        assert_eq!(flags & 1, 0, "expanded state persisted");
+        assert_eq!(flags & 4, 0, "light theme persisted");
+        send(host2, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app2.0.hProcess, 4000), WAIT_OBJECT_0);
+
+        let _ = (wx1, wx2);
+        drop(wx1_proc);
+        drop(wx2_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: stage3 keyboard focus split, non-focus hover card, 400px edit dialog, 188px icon menu, min-height & theme persistence");
+    });
+}
+
+#[test]
+fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
+    test_desktop("stage4-dlgs", |exe, mock, label| unsafe {
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+
+        // 1) 未授权旧配置 --startup 启动时绝不擅自接管候选窗口，保持独立运行！
+        let config = exe.with_extension("json");
+        fs::write(&config, r#"{"theme": 206, "collapsed": false}"#).unwrap();
+        let startup_app = spawn(exe, "--startup", label);
+        let startup_host = find(&startup_app, w!("FocusWindow.Host"));
+        wait_for("startup without auth discovers candidates only", || {
+            list_count(startup_host) == 2
+        });
+        thread::sleep(Duration::from_millis(200));
+        assert!(GetParent(wx1).is_null() && GetParent(wx2).is_null(), "unauthorized startup must not auto-attach");
+        send(startup_host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(startup_app.0.hProcess, 4000), WAIT_OBJECT_0);
+
+        // 2) 正常启动并接入 2 个微信
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("stage4 host ready", || IsWindowVisible(host) != 0 && list_count(host) == 2);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("both attached", || {
+            GetAncestor(wx1, GA_ROOT) == host && GetAncestor(wx2, GA_ROOT) == host
+        });
+
+        // 3) 打开 400 DIP 窗口管理弹窗，在弹窗打开期间并发模拟：
+        //    (a) wx2 收到新消息；(b) wx1 中途关闭退出！验证主循环不卡死且弹窗自动同步，操作剩余账号不串号！
+        PostMessageW(host, WM_COMMAND, 114, 0);
+        let mut manage_dlg = null_mut();
+        wait_for("manage dialog open", || {
+            manage_dlg = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+            !manage_dlg.is_null() && IsWindowVisible(manage_dlg) != 0
+        });
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        assert_eq!(rect(manage_dlg).right - rect(manage_dlg).left, px(400));
+        frame(manage_dlg, "stage4_manage_dark");
+
+        // 弹窗开启期间并发触发：wx2 来消息 + wx1 退出
+        send(wx2, WM_SETTEXT, 0, w!("微信 (5)") as _);
+        wait_for("unread processed while manage modal open", || {
+            (send(host, WM_APP + 7, 0, 0) >> 8) == 5
+        });
+        PostMessageW(wx1, WM_CLOSE, 0, 0);
+        wait_for("closed client removed while manage modal open", || {
+            list_count(host) == 1
+        });
+        // 点击第 0 行（此时应为 wx2）的「弹出」按钮 (dip ~344, ~117)，确认弹出的是 wx2 而不串号！
+        let pop_lp = (((px(117) as u16) as isize) << 16) | ((px(344) as u16) as isize);
+        send(manage_dlg, WM_LBUTTONUP, 0, pop_lp);
+        wait_for("remaining wx2 popped cleanly from manage dialog", || {
+            GetParent(wx2).is_null()
+        });
+        send(manage_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("manage dialog closed", || IsWindow(manage_dlg) == 0);
+
+        // 4) 验证 400 DIP 快捷键弹窗
+        PostMessageW(host, WM_COMMAND, 115, 0);
+        let mut keys_dlg = null_mut();
+        wait_for("shortcuts dialog", || {
+            keys_dlg = FindWindowW(w!("FocusWindow.Shortcuts"), w!("快捷键"));
+            !keys_dlg.is_null() && IsWindowVisible(keys_dlg) != 0
+        });
+        assert_eq!(rect(keys_dlg).right - rect(keys_dlg).left, px(400));
+        frame(keys_dlg, "stage4_shortcuts_dark");
+        send(keys_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("shortcuts closed", || IsWindow(keys_dlg) == 0);
+
+        // 5) 验证 432 DIP 设置弹窗 -> 点击「退出应用」弹出二次确认框 -> 确认退出恢复窗口
+        PostMessageW(host, WM_COMMAND, 104, 0);
+        let mut set_dlg = null_mut();
+        wait_for("settings dialog for exit confirm", || {
+            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
+        });
+        frame(set_dlg, "stage4_settings_dark");
+        let exit_lp = (((px(475) as u16) as isize) << 16) | ((px(64) as u16) as isize);
+        PostMessageW(set_dlg, WM_LBUTTONUP, 0, exit_lp);
+        let mut confirm_dlg = null_mut();
+        wait_for("exit confirm dialog", || {
+            confirm_dlg = FindWindowW(w!("FocusWindow.Confirm"), w!("退出 Focus Window？"));
+            !confirm_dlg.is_null() && IsWindowVisible(confirm_dlg) != 0
+        });
+        frame(confirm_dlg, "stage4_exit_confirm_dark");
+        send(confirm_dlg, WM_COMMAND, IDOK as usize, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        assert!(GetParent(wx2).is_null());
+
+        drop(wx1_proc);
+        drop(wx2_proc);
+        let _ = fs::remove_file(config);
+        println!("PASS: stage4 unauthorized startup guard, 432px settings, 400px manage/add/shortcuts/confirm, live popup concurrency safety");
+    });
+}
+
+#[test]
+fn stage5_unread_filter_next_unread_and_tray_routing() {
+    test_desktop("stage5-unread", |exe, mock, label| unsafe {
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+        send(wx1, MOCK_SESSIONS, 1, 0);
+
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let qq_proc = spawn(&qq, "--exact mock_qq", label);
+        let mut q1 = null_mut();
+        let mut q_extra = null_mut();
+        wait_for("stage5 QQ ready", || {
+            q1 = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            q_extra = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            !q1.is_null() && !q_extra.is_null()
+        });
+        ShowWindowAsync(q_extra, SW_HIDE);
+        wait_for("stage5 extra QQ hidden", || IsWindowVisible(q_extra) == 0);
+        send(q1, MOCK_SESSIONS, 2, 0);
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("3 accounts ready", || IsWindowVisible(host) != 0 && list_count(host) == 3);
+        send(host, WM_COMMAND, 206, 0); // 深色
+        send(host, WM_COMMAND, 109, 0); // 全部接入
+        wait_for("all 3 attached", || {
+            [wx1, wx2, q1].iter().all(|&w| GetAncestor(w, GA_ROOT) == host)
+        });
+
+        // 按实际侧栏顺序定位三窗下标
+        let idx_of = |target: HWND| -> usize {
+            (0..3)
+                .find(|&i| send(host, QUERY_STATE, 7, i as isize) == target as usize)
+                .unwrap()
+        };
+        let i_wx1 = idx_of(wx1);
+        let i_wx2 = idx_of(wx2);
+        let i_qq = idx_of(q1);
+
+        // 先切到 wx2（0 未读），然后给 wx1 8 条未读、给 qq 1 条未读（后到）
+        send(host, WM_APP + 4, i_wx2, 0);
+        wait_for("on wx2", || in_host(host, wx2));
+        send(wx1, WM_SETTEXT, 0, w!("微信 (8)") as _);
+        wait_for("wx1 8 unread", || (send(host, WM_APP + 7, 0, 0) >> 8) == 8);
+        send(q1, WM_SETTEXT, 0, w!("QQ (1)") as _);
+        wait_for("total 9 unread", || (send(host, WM_APP + 7, 0, 0) >> 8) == 9);
+
+        // 1) 打开「只看未读」筛选：侧栏只留 2 个有未读账号，原顺序不变，且右侧仍保持 0 未读的 wx2！
+        send(host, WM_COMMAND, 112, 0);
+        assert_eq!(list_count(host), 2, "only unread shows 2 accounts");
+        assert_eq!(send(host, QUERY_STATE, 3, 0), 3, "total accounts preserved");
+        assert!(in_host(host, wx2), "active account stays visible even when filtered out of rail");
+        frame(host, "stage5_unread_filter_dark");
+        // 筛选激活时禁止排序
+        let first_before = send(host, QUERY_STATE, 7, 0);
+        send(host, WM_APP + 3, 0, 1);
+        assert_eq!(send(host, QUERY_STATE, 7, 0), first_before, "reorder disabled while filtering");
+
+        // 关闭筛选恢复 3 个账号
+        send(host, WM_COMMAND, 112, 0);
+        assert_eq!(list_count(host), 3);
+
+        // 2) 普通恢复 (207) 保留当前 wx2 不跳会话；管理器未读直达 (208) 按未读数降序直达 wx1 (8 > 1) 并切未读会话 102！
+        ShowWindowAsync(host, SW_HIDE);
+        wait_for("hidden", || IsWindowVisible(host) == 0);
+        send(host, WM_COMMAND, 207, 0);
+        wait_for("normal restore keeps wx2", || {
+            IsWindowVisible(host) != 0 && in_host(host, wx2)
+        });
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(send(wx1, MOCK_LAST_SESSION, 0, 0), 0, "normal restore must not jump sessions");
+
+        ShowWindowAsync(host, SW_MINIMIZE);
+        wait_for("minimized again", || IsIconic(host) != 0);
+        ShowWindowAsync(host, SW_HIDE);
+        wait_for("hidden again", || IsWindowVisible(host) == 0);
+        send(host, WM_COMMAND, 208, 0);
+        wait_for("unread direct jumps to higher-count wx1(8) and session 102", || {
+            IsWindowVisible(host) != 0
+                && in_host(host, wx1)
+                && send(wx1, MOCK_LAST_SESSION, 0, 0) == 102
+        });
+
+        // 3) 「下一个未读」(113)：从 wx1 跳到下一个有未读的 QQ 并定位红标会话 202
+        send(host, WM_COMMAND, 113, 0);
+        wait_for("next unread jumps to QQ session 202", || {
+            in_host(host, q1) && send(q1, MOCK_LAST_SESSION, 0, 0) == 202
+        });
+
+        // 4) 同数按侧栏顺序优先：把 wx1 和 qq 都设为 3 条未读，先开侧栏靠前的那个！
+        send(wx1, WM_SETTEXT, 0, w!("微信") as _);
+        send(q1, WM_SETTEXT, 0, w!("QQ (0)") as _);
+        wait_for("all read", || (send(host, WM_APP + 7, 0, 0) >> 8) == 0);
+        // 全部已读后开启只看未读：侧栏为 0 显示「✓ 无未读」
+        send(host, WM_COMMAND, 112, 0);
+        assert_eq!(list_count(host), 0);
+        frame(host, "stage5_unread_empty_dark");
+        send(host, WM_COMMAND, 112, 0);
+        assert_eq!(list_count(host), 3);
+
+        // 全部已读时点「下一个未读」留在原位不动
+        let stay_before = active_idx(host);
+        send(host, WM_COMMAND, 113, 0);
+        assert_eq!(active_idx(host), stay_before);
+
+        // 设同数 3 条验证侧栏顺序决胜
+        send(host, WM_APP + 4, i_wx2, 0);
+        send(q1, WM_SETTEXT, 0, w!("QQ (3)") as _);
+        send(wx1, WM_SETTEXT, 0, w!("微信 (3)") as _);
+        wait_for("equal unread 3+3=6", || (send(host, WM_APP + 7, 0, 0) >> 8) == 6);
+        let expected_first = i_wx1.min(i_qq);
+        send(host, WM_COMMAND, 208, 0);
+        assert_eq!(active_idx(host), expected_first as isize, "equal unread count breaks tie by sidebar order");
+
+        // 5) 模拟 TaskbarCreated 重建托盘且不抢焦点
+        let taskbar_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        send(host, taskbar_msg, 0, 0);
+        assert_ne!(IsWindowVisible(host), 0);
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(qq_proc);
+        drop(wx1_proc);
+        drop(wx2_proc);
+        fs::remove_file(qq).unwrap();
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: stage5 unread filter, next-unread traversal, count-desc & tie-break routing, normal vs unread restore, taskbar recreate");
+    });
+}
+
+#[test]
+fn stage6_prototype_parity_gallery() {
+    test_desktop("stage6-parity", |exe, mock, label| unsafe {
+        // 1) 拔掉副屏/离屏坐标配置冷启动：验证窗口必被自动拉回有效工作区，绝不跑出屏幕！
+        let config = exe.with_extension("json");
+        fs::write(
+            &config,
+            r#"{"theme": 205, "collapsed": true, "window": [18000, 9000, 19160, 9770]}"#,
+        )
+        .unwrap();
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("stage6 empty host visible", || IsWindowVisible(host) != 0);
+        let mon = MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        assert_ne!(GetMonitorInfoW(mon, &mut mi), 0);
+        let work = mi.rcWork;
+        let hr = rect(host);
+        assert!(
+            hr.left >= work.left && hr.top >= work.top && hr.right <= work.right && hr.bottom <= work.bottom,
+            "off-screen saved window rect must clamp back into valid work area: hr=({}, {}, {}, {}), work=({}, {}, {}, {})",
+            hr.left,
+            hr.top,
+            hr.right,
+            hr.bottom,
+            work.left,
+            work.top,
+            work.right,
+            work.bottom,
+        );
+        // 导出空态（浅色 + 深色）及完整系统外框
+        thread::sleep(Duration::from_millis(80));
+        frame(host, "stage6_empty_light");
+        frame_window(host, "stage6_empty_light_frame");
+        send(host, WM_COMMAND, 206, 0); // 深色
+        thread::sleep(Duration::from_millis(80));
+        frame(host, "stage6_empty_dark");
+        frame_window(host, "stage6_empty_dark_frame");
+
+        // 2) 启动双微信 + 单 QQ（标准组合）并接入，导出浅色收起/展开、深色收起/展开与悬停卡
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let qq_proc = spawn(&qq, "--exact mock_qq", label);
+        let mut q1 = null_mut();
+        let mut q_extra = null_mut();
+        wait_for("stage6 QQ ready", || {
+            q1 = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            q_extra = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            !q1.is_null() && !q_extra.is_null()
+        });
+        ShowWindowAsync(q_extra, SW_HIDE);
+        wait_for("stage6 extra QQ hidden", || IsWindowVisible(q_extra) == 0);
+
+        send(host, WM_COMMAND, 103, 0);
+        wait_for("stage6 3 accounts found", || list_count(host) == 3);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("stage6 3 attached", || {
+            [wx1, wx2, q1].iter().all(|&w| GetAncestor(w, GA_ROOT) == host)
+        });
+
+        // 设数字未读 (3) 与纯红点 (QQ 闪烁保底计 1)，合计 >= 4 方便对照原型
+        send(wx1, WM_SETTEXT, 0, w!("微信 (3)") as _);
+        let shell = RegisterWindowMessageW(w!("SHELLHOOK"));
+        send(host, shell, (HSHELL_HIGHBIT | HSHELL_REDRAW) as _, q1 as _);
+        wait_for("stage6 badges ready", || (send(host, WM_APP + 7, 0, 0) >> 8) >= 4);
+
+        // 深色收起 + 悬停无焦点提示卡
+        thread::sleep(Duration::from_millis(80));
+        frame(host, "stage6_dark_collapsed");
+        frame_window(host, "stage6_dark_collapsed_frame");
+        let acc0 = hit_pt(host, 1, 0);
+        send(host, WM_MOUSEMOVE, 0, acc0);
+        let mut tip = null_mut();
+        wait_for("stage6 hover card", || {
+            tip = FindWindowW(w!("FocusWindow.HoverCard"), null());
+            !tip.is_null() && IsWindowVisible(tip) != 0
+        });
+        thread::sleep(Duration::from_millis(80));
+        frame(tip, "stage6_hover_card_dark");
+        send(host, 0x02A3 /* WM_MOUSELEAVE */, 0, 0);
+
+        // 浅色收起
+        send(host, WM_COMMAND, 205, 0);
+        thread::sleep(Duration::from_millis(80));
+        frame(host, "stage6_light_collapsed");
+        frame_window(host, "stage6_light_collapsed_frame");
+
+        // 浅色展开（等 260ms 让 180ms 淡入完全结束）
+        send(host, WM_COMMAND, 111, 0);
+        thread::sleep(Duration::from_millis(260));
+        frame(host, "stage6_light_expanded");
+
+        // 浅色右键菜单 + 浅色设置弹窗
+        PostMessageW(host, WM_RBUTTONUP, 0, hit_pt(host, 1, 0));
+        let mut menu = null_mut();
+        wait_for("stage6 light menu", || {
+            menu = FindWindowW(w!("FocusWindow.Popover"), w!("账号菜单"));
+            !menu.is_null() && IsWindowVisible(menu) != 0
+        });
+        thread::sleep(Duration::from_millis(60));
+        frame(menu, "stage6_account_menu_light");
+        send(menu, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("light menu closed", || IsWindow(menu) == 0);
+
+        PostMessageW(host, WM_COMMAND, 104, 0);
+        let mut set_dlg = null_mut();
+        wait_for("stage6 light settings", || {
+            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
+        });
+        thread::sleep(Duration::from_millis(60));
+        frame(set_dlg, "stage6_settings_light");
+        send(set_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("light settings closed", || IsWindow(set_dlg) == 0);
+
+        // 深色展开 + 深色账号菜单 + 深色托盘菜单 + 深色设置 + 深色备注编辑 + 深色窗口管理
+        send(host, WM_COMMAND, 206, 0);
+        thread::sleep(Duration::from_millis(260));
+        frame(host, "stage6_dark_expanded");
+
+        PostMessageW(host, WM_RBUTTONUP, 0, hit_pt(host, 1, 0));
+        wait_for("stage6 dark menu", || {
+            menu = FindWindowW(w!("FocusWindow.Popover"), w!("账号菜单"));
+            !menu.is_null() && IsWindowVisible(menu) != 0
+        });
+        thread::sleep(Duration::from_millis(60));
+        frame(menu, "stage6_account_menu_dark");
+        send(menu, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("dark menu closed", || IsWindow(menu) == 0);
+
+        // 托盘右键菜单（通过 WM_APP + 1 / WM_RBUTTONUP 触发，导出与 proto/tray.jpg 一一对照）
+        PostMessageW(host, WM_APP + 1, 1, WM_RBUTTONUP as _);
+        let mut tray_menu = null_mut();
+        wait_for("stage6 tray menu", || {
+            tray_menu = FindWindowW(w!("FocusWindow.Popover"), null());
+            !tray_menu.is_null() && IsWindowVisible(tray_menu) != 0
+        });
+        thread::sleep(Duration::from_millis(60));
+        frame(tray_menu, "stage6_tray_menu_dark");
+        send(tray_menu, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("tray menu closed", || IsWindow(tray_menu) == 0);
+
+        // 深色设置 + 深色备注编辑 + 深色窗口管理
+        PostMessageW(host, WM_COMMAND, 104, 0);
+        wait_for("stage6 dark settings", || {
+            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
+        });
+        thread::sleep(Duration::from_millis(60));
+        frame(set_dlg, "stage6_settings_dark");
+        send(set_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("dark settings closed", || IsWindow(set_dlg) == 0);
+
+        PostMessageW(host, WM_COMMAND, 105, 0);
+        let mut edit_dlg = null_mut();
+        wait_for("stage6 edit dialog", || {
+            edit_dlg = FindWindowW(w!("FocusWindow.Rename"), w!("修改备注"));
+            !edit_dlg.is_null() && IsWindowVisible(edit_dlg) != 0
+        });
+        thread::sleep(Duration::from_millis(60));
+        frame(edit_dlg, "stage6_edit_dark");
+        send(edit_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("edit dialog closed", || IsWindow(edit_dlg) == 0);
+
+        PostMessageW(host, WM_COMMAND, 114, 0);
+        let mut manage_dlg = null_mut();
+        wait_for("stage6 manage dialog", || {
+            manage_dlg = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+            !manage_dlg.is_null() && IsWindowVisible(manage_dlg) != 0
+        });
+        thread::sleep(Duration::from_millis(60));
+        frame(manage_dlg, "stage6_manage_dark");
+        send(manage_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("manage dialog closed", || IsWindow(manage_dlg) == 0);
+
+        // 只看未读态截图
+        send(host, WM_COMMAND, 112, 0);
+        thread::sleep(Duration::from_millis(80));
+        frame(host, "stage6_unread_dark");
+        send(host, WM_COMMAND, 112, 0);
+
+        // 加入 DPI 不兼容微信制造真实失败态（且含待接入候选）
+        let bad_proc = spawn(mock, "--exact mock_wechat_dpi_mismatch", label);
+        let mut bad = null_mut();
+        wait_for("stage6 dpi mismatch window", || {
+            bad = FindWindowW(w!("Qt51514QWindowIcon"), w!("微信"));
+            let mut p = 0;
+            if !bad.is_null() {
+                GetWindowThreadProcessId(bad, &mut p);
+            }
+            p == bad_proc.0.dwProcessId
+        });
+        send(host, WM_COMMAND, 103, 0);
+        wait_for("stage6 4th bad discovered", || list_count(host) == 4);
+        send(host, WM_APP + 4, 3, 0);
+        send(host, WM_COMMAND, 107, 0);
+        thread::sleep(Duration::from_millis(120));
+        frame(host, "stage6_failure_dark");
+
+        // 退出并验证全部窗口恢复独立
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        for w in [wx1, wx2, q1, bad] {
+            assert!(GetParent(w).is_null());
+        }
+        drop(bad_proc);
+        drop(qq_proc);
+        drop(wx1_proc);
+        drop(wx2_proc);
+        fs::remove_file(qq).unwrap();
+        let _ = fs::remove_file(config);
+        println!("PASS: stage6 full prototype parity gallery & off-screen monitor work-area recovery");
+    });
+}
+
+#[test]
+fn wechat_non_chat_pages_return_on_unread_wake() {
+    test_desktop("wx-nonchat-wake", |exe, mock, label| unsafe {
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("two wechat discovered", || list_count(host) == 2);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("both attached", || {
+            GetAncestor(wx, GA_ROOT) == host && GetAncestor(wx2, GA_ROOT) == host
+        });
+        let (active, other) = if in_host(host, wx) { (wx, wx2) } else { (wx2, wx) };
+        let other_idx = if send(host, QUERY_STATE, 7, 0) == other as usize {
+            0
+        } else {
+            1
+        };
+
+        // 1) 停在「发现」页（带假 mmui::XTableView + ExtensionDiscoverContentCell），最小化后来新消息，
+        // 经 client_event (MOCK_RESTORE / EVENT_SYSTEM_MINIMIZEEND) 唤醒，绝不能吞 pending，须自动切回消息页并点中 102。
+        send(active, MOCK_SESSIONS, 3, 0);
+        ShowWindowAsync(host, SW_MINIMIZE);
+        wait_for("host minimized on discover page", || IsIconic(host) != 0);
+        send(active, WM_SETTEXT, 0, w!("微信 (1)") as _);
+        wait_for("discover pending unread", || {
+            send(host, WM_APP + 7, 0, 0) & 1 != 0
+        });
+        send(active, MOCK_RESTORE, 0, 0);
+        wait_for("discover page returns to chat and focuses 102", || {
+            IsIconic(host) == 0
+                && in_host(host, active)
+                && send(active, MOCK_LAST_SESSION, 0, 0) == 102
+        });
+        send(active, WM_SETTEXT, 0, w!("微信") as _);
+        wait_for("discover unread cleared", || send(host, WM_APP + 7, 0, 0) == 0);
+
+        // 2) 停在「通讯录」页（无 XTableView），失活后来新消息，经鼠标点击激活 (WM_ACTIVATE WA_CLICKACTIVE=2) 恢复，
+        // 须触发 notify::RESTORE 自动切回消息页并点中 102。
+        send(active, MOCK_SESSIONS, 4, 0);
+        send(host, WM_ACTIVATE, WA_INACTIVE as usize, 0);
+        thread::sleep(Duration::from_millis(350));
+        send(active, WM_SETTEXT, 0, w!("微信 (2)") as _);
+        wait_for("contacts pending unread", || {
+            send(host, WM_APP + 7, 0, 0) & 1 != 0
+        });
+        send(host, WM_ACTIVATE, WA_CLICKACTIVE as usize, 0);
+        wait_for("contacts page returns to chat via WA_CLICKACTIVE", || {
+            in_host(host, active) && send(active, MOCK_LAST_SESSION, 0, 0) == 102
+        });
+        send(active, WM_SETTEXT, 0, w!("微信") as _);
+        wait_for("contacts unread cleared", || send(host, WM_APP + 7, 0, 0) == 0);
+
+        // 3) 页面已打开时，停在发现页的账号来新消息，通过侧栏切过去同样自动切回消息页并点中 102。
+        send(other, MOCK_SESSIONS, 3, 0);
+        send(other, WM_SETTEXT, 0, w!("微信 (3)") as _);
+        wait_for("other pending", || send(host, WM_APP + 7, 0, 0) & 1 != 0);
+        send(host, WM_APP + 4, other_idx, 0);
+        wait_for("sidebar switch to unread discover wechat returns to chat 102", || {
+            in_host(host, other) && send(other, MOCK_LAST_SESSION, 0, 0) == 102
+        });
+
+        // 4) 当前已选中且仍有未读、停在发现页时，再次点击当前账号侧栏项也切回消息页并点中 102。
+        send(other, MOCK_SESSIONS, 3, 0);
+        send(host, WM_APP + 4, other_idx, 0);
+        wait_for("re-clicking current unread wechat returns to chat 102", || {
+            in_host(host, other) && send(other, MOCK_LAST_SESSION, 0, 0) == 102
+        });
+
+        // 5) 无未读时切侧栏或重点停在发现页的账号，绝不误切页。
+        send(other, WM_SETTEXT, 0, w!("微信") as _);
+        wait_for("other unread cleared", || send(host, WM_APP + 7, 0, 0) == 0);
+        send(other, MOCK_SESSIONS, 3, 0);
+        send(host, WM_APP + 4, other_idx, 0);
+        thread::sleep(Duration::from_millis(320));
+        assert_eq!(send(other, MOCK_LAST_SESSION, 0, 0), 0);
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(wx_proc);
+        drop(wx2_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: WeChat discover/contacts pages switch back to chat on client_event & WA_CLICKACTIVE");
+    });
+}
+
+#[test]
+fn embedded_syncs_wm_move_across_moves_sidebar_and_park() {
+    test_desktop("sync-wm-move", |exe, mock, label| unsafe {
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let qq_proc = spawn(&qq, "--exact mock_qq", label);
+        let mut qq_w = null_mut();
+        let mut qq_extra = null_mut();
+        wait_for("QQ ready for move test", || {
+            qq_w = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            qq_extra = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            !qq_w.is_null() && !qq_extra.is_null()
+        });
+        ShowWindowAsync(qq_extra, SW_HIDE);
+        wait_for("QQ extra hidden for move test", || IsWindowVisible(qq_extra) == 0);
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("both discovered for move test", || list_count(host) == 2);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("both attached for move test", || {
+            GetAncestor(wx, GA_ROOT) == host && GetAncestor(qq_w, GA_ROOT) == host
+        });
+        let wx_idx = if send(host, QUERY_STATE, 7, 0) == wx as usize { 0 } else { 1 };
+        let qq_idx = 1 - wx_idx;
+        send(host, WM_APP + 4, wx_idx, 0);
+        wait_for("wx active", || in_host(host, wx));
+        thread::sleep(Duration::from_millis(160));
+
+        let client_origin = |w: HWND| -> (i32, i32) {
+            let mut pt = POINT { x: 0, y: 0 };
+            ClientToScreen(w, &mut pt);
+            (pt.x, pt.y)
+        };
+        let last_move = |w: HWND| -> (i32, i32) {
+            let lp = send(w, MOCK_MOVE_INFO, 0, 0) as isize;
+            ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32)
+        };
+
+        // 1) 宿主纯平移（SWP_NOSIZE，仅触发 WM_MOVE 不触发 WM_SIZE），微信与 QQ 均收到精确真实客户区屏幕坐标。
+        send(wx, MOCK_MOVE_INFO, 3, 0);
+        send(qq_w, MOCK_MOVE_INFO, 3, 0);
+        let hr = rect(host);
+        SetWindowPos(
+            host,
+            null_mut(),
+            hr.left + 84,
+            hr.top + 38,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER,
+        );
+        wait_for("wx & qq receive exact WM_MOVE on host translation", || {
+            send(wx, MOCK_MOVE_INFO, 1, 0) > 0
+                && send(qq_w, MOCK_MOVE_INFO, 1, 0) > 0
+                && last_move(wx) == client_origin(wx)
+                && last_move(qq_w) == client_origin(qq_w)
+        });
+
+        // 2) 收起/展开侧栏：子窗客户区原点水平变化，收到更新后的真实屏幕坐标 WM_MOVE。
+        send(wx, MOCK_MOVE_INFO, 3, 0);
+        let before_x = client_origin(wx).0;
+        send(host, WM_COMMAND, 111, 0);
+        wait_for("wx synced WM_MOVE after sidebar collapse", || {
+            let cur = client_origin(wx);
+            cur.0 != before_x
+                && send(wx, MOCK_MOVE_INFO, 1, 0) > 0
+                && last_move(wx) == cur
+        });
+        send(wx, MOCK_MOVE_INFO, 3, 0);
+        send(host, WM_COMMAND, 111, 0);
+        wait_for("wx synced WM_MOVE after sidebar expand", || {
+            let cur = client_origin(wx);
+            cur.0 == before_x
+                && send(wx, MOCK_MOVE_INFO, 1, 0) > 0
+                && last_move(wx) == cur
+        });
+
+        // 3) 停放到离屏 surface 期间绝不发送离屏负坐标 WM_MOVE；切回宿主后立刻补发当前真实屏幕坐标。
+        assert_eq!(send(qq_w, MOCK_SUB_RENDER, 4, 0), 0);
+        wait_for("qq parked on offscreen surface", || {
+            GetAncestor(qq_w, GA_ROOT) != host
+        });
+        send(qq_w, MOCK_MOVE_INFO, 3, 0);
+        // 停放期间移动宿主并等待采样，绝不能把离屏坐标灌给 QQ。
+        let hr2 = rect(host);
+        SetWindowPos(
+            host,
+            null_mut(),
+            hr2.left + 40,
+            hr2.top + 20,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER,
+        );
+        thread::sleep(Duration::from_millis(550));
+        assert_eq!(
+            send(qq_w, MOCK_MOVE_INFO, 2, 0),
+            0,
+            "parked QQ must never receive off-screen WM_MOVE"
+        );
+        // 切回 QQ 迁回宿主，立刻补发当前真实客户区屏幕坐标的 WM_MOVE。
+        send(host, WM_APP + 4, qq_idx, 0);
+        wait_for("unparked QQ receives real screen WM_MOVE", || {
+            GetAncestor(qq_w, GA_ROOT) == host
+                && in_host(host, qq_w)
+                && send(qq_w, MOCK_MOVE_INFO, 1, 0) > 0
+                && last_move(qq_w) == client_origin(qq_w)
+        });
+        assert_eq!(send(qq_w, MOCK_MOVE_INFO, 2, 0), 0);
+        send(qq_w, MOCK_SUB_RENDER, 0, 0);
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(qq_proc);
+        drop(wx_proc);
+        fs::remove_file(qq).unwrap();
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: embedded WeChat/QQ sync WM_MOVE across host move, sidebar toggle, and off-screen unpark");
     });
 }

@@ -13,6 +13,46 @@ pub const AUTOSTART: usize = 203;
 pub const SYSTEM: usize = 204;
 pub const LIGHT: usize = 205;
 pub const DARK: usize = 206;
+pub const RESTORE_NORMAL: usize = 207;
+pub const OPEN_UNREAD: usize = 208;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgeMode {
+    Account,
+    Initial,
+    Local,
+}
+
+impl Default for BadgeMode {
+    fn default() -> Self {
+        Self::Account
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AccountProfile {
+    pub tone: Option<usize>,
+    pub show_name: bool,
+    pub mode: Option<BadgeMode>,
+    pub avatar_path: Option<String>,
+}
+
+impl AccountProfile {
+    pub fn resolved_mode(&self) -> BadgeMode {
+        if let Some(m) = self.mode {
+            return m;
+        }
+        if !self.show_name && self.avatar_path.is_some() {
+            BadgeMode::Local
+        } else if self.show_name {
+            BadgeMode::Initial
+        } else {
+            BadgeMode::Account
+        }
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,6 +63,8 @@ pub struct Settings {
     pub maximized: bool,
     pub order: Vec<(String, String)>,
     pub notes: BTreeMap<String, String>,
+    pub profiles: BTreeMap<String, AccountProfile>,
+    pub auto_attach_authorized: Option<bool>,
 }
 
 fn is_account_key(key: &str) -> bool {
@@ -55,6 +97,16 @@ impl Settings {
                 self.notes.insert(account.clone(), note.to_string());
             }
         }
+    }
+    pub fn set_profile(&mut self, c: &client::Client, profile: AccountProfile) {
+        // 仅对跨重启稳定的账号键持久化标识偏好；无稳定账号身份时仅保持当前窗口临时内存绑定。
+        if let Some(account) = &c.account {
+            self.profiles.insert(account.clone(), profile);
+        }
+    }
+    pub fn profile_for(&self, c: &client::Client) -> Option<AccountProfile> {
+        let account = c.account.as_deref()?;
+        self.profiles.get(account).cloned()
     }
     pub fn note_for(&self, c: &client::Client) -> Option<String> {
         if let Some(account) = &c.account {
@@ -235,28 +287,6 @@ fn startup_round_trip() {
     }
 }
 
-pub unsafe fn choose_app(host: HWND, dark: bool) -> Option<Kind> {
-    let apps = [Kind::WeChat, Kind::Qq];
-    let mut rows = vec![ui::PopoverRow::Header("启动应用")];
-    for (id, kind) in apps.iter().enumerate() {
-        rows.push(ui::PopoverRow::Action {
-            id,
-            label: kind.label(),
-            checked: false,
-            toggle: None,
-            danger: false,
-        });
-    }
-    let id = ui::show_popover(
-        host,
-        dark,
-        "添加窗口",
-        rows,
-        Some(GetDlgItem(host, ui::LAUNCH as _)),
-    )?;
-    apps.get(id).copied()
-}
-
 unsafe fn installed_path(kind: Kind) -> Option<PathBuf> {
     match kind {
         Kind::WeChat => ["Weixin", "WeChat"].into_iter().find_map(|name| {
@@ -316,7 +346,13 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
     Ok(())
 }
 
-pub unsafe fn tray(host: HWND, op: u32, unread: usize, icon: HICON) -> bool {
+pub unsafe fn tray(
+    host: HWND,
+    op: u32,
+    unread_windows: usize,
+    has_unknown_unread: bool,
+    icon: HICON,
+) -> bool {
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as _,
         hWnd: host,
@@ -326,10 +362,12 @@ pub unsafe fn tray(host: HWND, op: u32, unread: usize, icon: HICON) -> bool {
         hIcon: icon,
         ..Default::default()
     };
-    let tip = if unread == 0 {
+    let tip = if unread_windows == 0 {
         "Focus Window".to_string()
+    } else if has_unknown_unread {
+        format!("Focus Window · {unread_windows} 个窗口有未读（含未知数量提醒）")
     } else {
-        format!("Focus Window · {unread} 个窗口有未读消息")
+        format!("Focus Window · {unread_windows} 个窗口有未读消息")
     };
     for (slot, c) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
         *slot = c;
@@ -358,14 +396,14 @@ fn tray_lifecycle() {
         assert!(!w.is_null());
         let mut pulse = notify::Pulse::new();
         let base = pulse.icon();
-        let added = tray(w, NIM_ADD, 0, base);
+        let added = tray(w, NIM_ADD, 0, false, base);
         pulse.sync(w, true);
         let blank = pulse.icon();
-        let changed = added && tray(w, NIM_MODIFY, 2, blank);
+        let changed = added && tray(w, NIM_MODIFY, 2, true, blank);
         pulse.tick();
         let normal = pulse.icon();
         pulse.sync(w, false);
-        let removed = added && tray(w, NIM_DELETE, 0, base);
+        let removed = added && tray(w, NIM_DELETE, 0, false, base);
         DestroyWindow(w);
         assert!(!blank.is_null() && base != blank);
         assert_eq!(normal, base);
@@ -376,27 +414,51 @@ fn tray_lifecycle() {
     }
 }
 
-pub unsafe fn menu(host: HWND, theme: usize, dark: bool, anchor: Option<HWND>) {
+pub unsafe fn menu(host: HWND, theme: usize, dark: bool, unread_total: u32, anchor: Option<RECT>) {
     let mut rows = Vec::new();
     if anchor.is_none() {
         rows.push(ui::PopoverRow::Action {
-            id: OPEN,
-            label: "打开管理器",
+            id: RESTORE_NORMAL,
+            label: "恢复窗口",
+            icon: ui::PopoverIcon::Restore,
             checked: false,
             toggle: None,
             danger: false,
         });
+        if unread_total > 0 {
+            let label = match unread_total {
+                1 => "查看未读 (1)",
+                2 => "查看未读 (2)",
+                3 => "查看未读 (3)",
+                4 => "查看未读 (4)",
+                5 => "查看未读 (5)",
+                6 => "查看未读 (6)",
+                7 => "查看未读 (7)",
+                8 => "查看未读 (8)",
+                9 => "查看未读 (9)",
+                _ => "查看未读 (9+)",
+            };
+            rows.push(ui::PopoverRow::Action {
+                id: OPEN_UNREAD,
+                label,
+                icon: ui::PopoverIcon::Unread,
+                checked: false,
+                toggle: None,
+                danger: false,
+            });
+        }
         rows.push(ui::PopoverRow::Divider);
     }
-    rows.push(ui::PopoverRow::Header("外观主题"));
-    for (id, label, checked) in [
-        (SYSTEM, "跟随系统", !matches!(theme, LIGHT | DARK)),
-        (LIGHT, "浅色模式", theme == LIGHT),
-        (DARK, "深色模式", theme == DARK),
+    rows.push(ui::PopoverRow::Header("颜色模式"));
+    for (id, label, icon, checked) in [
+        (SYSTEM, "跟随系统", ui::PopoverIcon::ThemeSystem, !matches!(theme, LIGHT | DARK)),
+        (LIGHT, "浅色", ui::PopoverIcon::ThemeLight, theme == LIGHT),
+        (DARK, "深色", ui::PopoverIcon::ThemeDark, theme == DARK),
     ] {
         rows.push(ui::PopoverRow::Action {
             id,
             label,
+            icon,
             checked,
             toggle: None,
             danger: false,
@@ -405,7 +467,8 @@ pub unsafe fn menu(host: HWND, theme: usize, dark: bool, anchor: Option<HWND>) {
     rows.push(ui::PopoverRow::Divider);
     rows.push(ui::PopoverRow::Action {
         id: AUTOSTART,
-        label: "开机自启",
+        label: "开机自动启动",
+        icon: ui::PopoverIcon::None,
         checked: false,
         toggle: Some(autostart()),
         danger: false,
@@ -414,6 +477,7 @@ pub unsafe fn menu(host: HWND, theme: usize, dark: bool, anchor: Option<HWND>) {
     rows.push(ui::PopoverRow::Action {
         id: EXIT,
         label: "退出并恢复所有窗口",
+        icon: ui::PopoverIcon::Exit,
         checked: false,
         toggle: None,
         danger: true,
@@ -424,17 +488,54 @@ pub unsafe fn menu(host: HWND, theme: usize, dark: bool, anchor: Option<HWND>) {
 }
 
 pub unsafe fn title_style(w: HWND, dark: bool) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     let v = dark as i32;
-    windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(w, 20, (&v as *const i32).cast(), 4);
+    DwmSetWindowAttribute(w, 20, (&v as *const i32).cast(), 4);
+    let corner = 2i32; // DWMWCP_ROUND
+    DwmSetWindowAttribute(w, 33, (&corner as *const i32).cast(), 4);
+    // DWMWA_COLOR_NONE (0xFFFFFFFE)：关闭系统默认 1px 外边框，彻底杜绝深色模式白边。
+    let border = 0xFFFF_FFFEu32;
+    DwmSetWindowAttribute(w, 34, (&border as *const u32).cast(), 4);
 }
 
-pub unsafe fn rename(host: HWND, value: &str, dark: bool) -> Option<String> {
-    ui::show_rename(host, value, dark)
+pub unsafe fn pick_avatar_file(owner: HWND) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let filter = wide("图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0所有文件 (*.*)\0*.*\0");
+    let title = wide("选择本地账号头像");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: buf.as_mut_ptr(),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if GetOpenFileNameW(&mut ofn) == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&x| x == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+pub unsafe fn rename(
+    host: HWND,
+    value: &str,
+    tone: usize,
+    mode: BadgeMode,
+    has_account_avatar: bool,
+    avatar_path: Option<&str>,
+    dark: bool,
+) -> Option<ui::EditResult> {
+    ui::show_edit_account(host, value, tone, mode, has_account_avatar, avatar_path, dark)
 }
 
 #[test]
 fn account_notes_persist_across_offline_and_restart() {
     let make = |kind, key: &str, account: Option<&str>, note: &str| client::Client {
+        id: client::next_client_id(),
+        generation: client::next_generation(),
         kind,
         hwnd: null_mut(),
         pid: 1,
@@ -444,6 +545,11 @@ fn account_notes_persist_across_offline_and_restart() {
         account_probes: 0,
         number: 1,
         note: note.into(),
+        tone: None,
+        badge_mode: BadgeMode::Account,
+        avatar_path: None,
+        account_avatar: None,
+        avatar_probe_at: None,
         focus: null_mut(),
         badge: false,
         badge_count: 0,
@@ -451,6 +557,7 @@ fn account_notes_persist_across_offline_and_restart() {
         tray_flash: false,
         count: 0,
         pending: None,
+        failed: None,
         embedded: None,
     };
     let mut s = Settings::default();
@@ -511,4 +618,24 @@ fn account_notes_persist_across_offline_and_restart() {
         "",
     );
     assert_eq!(s.note_for(&qq_again), None);
+}
+
+#[test]
+fn legacy_settings_json_preserves_long_notes_and_falls_back_unknown_theme() {
+    let raw = r#"{
+        "theme": 999,
+        "collapsed": true,
+        "window": [100, 80, 1260, 850],
+        "maximized": false,
+        "order": [["wechat:account:Legacy", "这是一个超过十六个字符的旧版超长备注名称"]],
+        "notes": {"wechat:account:Legacy": "这是一个超过十六个字符的旧版超长备注名称"}
+    }"#;
+    let parsed: Settings = serde_json::from_str(raw).unwrap();
+    assert!(parsed.collapsed);
+    assert_eq!(parsed.window, Some([100, 80, 1260, 850]));
+    assert!(!matches!(parsed.theme, LIGHT | DARK));
+    assert_eq!(
+        parsed.notes.get("wechat:account:Legacy").map(String::as_str),
+        Some("这是一个超过十六个字符的旧版超长备注名称")
+    );
 }
