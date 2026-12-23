@@ -490,6 +490,7 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             if lp != 0 {
                 SetPropW(w, w!("MOW_AVATAR"), lp as HANDLE);
                 InvalidateRect(w, null(), 0);
+                UpdateWindow(w);
             }
             // 创建真实 Win32 头像子控件，让 IUIAutomation 走与真实微信/QQ 完全一致的跨进程识别路径。
             let old = GetPropW(w, w!("MOW_ACC")) as HWND;
@@ -5206,5 +5207,88 @@ fn wm_close_hide_guards_transient_focus_bounce_and_allows_later_wake() {
         drop(wx2_proc);
         let _ = fs::remove_file(exe.with_extension("json"));
         println!("PASS: WM_CLOSE tray hide guards transient focus bounce within 400ms and allows wake after 400ms");
+    });
+}
+
+#[test]
+fn grayscale_placeholder_avatar_refreshes_automatically() {
+    test_desktop("avatar-recheck", |exe, mock, label| unsafe {
+        write_auto_attach_disabled(exe);
+        let a = spawn(mock, "--exact mock_window", label);
+        let wa = find(&a, w!("Qt51514QWindowIcon"));
+        // mock_window 随后创建的「辅助窗口」位于 (0,0,720,410)，先把主窗置顶避免独立阶段被遮挡。
+        SetWindowPos(
+            wa,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        // 模拟新电脑首次登录微信早期渲染的灰阶默认人像占位图（灰底 + 白剪影，亮度差 >= 12）。
+        send(wa, MOCK_ACCOUNT, 1, 0x808080);
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("first wechat discovered", || list_count(host) == 1);
+        if send(host, QUERY_STATE, 4, 0) & 1 == 0 {
+            send(host, WM_COMMAND, 111, 0);
+        }
+        let avatar_color = |idx: isize| {
+            let (w, _, pixels) = capture_client(host);
+            let pt = hit_pt(host, 1, idx);
+            pixels[((pt >> 16) * w as isize + (pt & 0xffff)) as usize] & 0xffffff
+        };
+        let is_gray = |rgb: u32| {
+            let (r, g, b) = ((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
+            let hi = r.max(g).max(b);
+            let lo = r.min(g).min(b);
+            hi - lo <= 8 && hi < 220 && lo > 60
+        };
+        let is_red = |rgb: u32| {
+            let (r, g, b) = ((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
+            r > g + 80 && r > b + 80
+        };
+
+        // 1) 纯未接入状态下，首次捕获灰阶占位后，等待延迟复核自动更新为真实彩色头像。
+        wait_for("unattached grayscale placeholder cached", || {
+            is_gray(avatar_color(0))
+        });
+        send(wa, MOCK_ACCOUNT, 1, 0x1818ed);
+        wait_for("unattached grayscale avatar refreshed automatically", || {
+            is_red(avatar_color(0))
+        });
+        assert!(!in_host(host, wa));
+
+        // 2) 独立阶段缓存灰阶占位图 -> 微信加载完成变彩色 -> 接入微信（不触发手动切换模式）自动刷新。
+        drop(a);
+        wait_for("first wechat removed", || list_count(host) == 0);
+        let b = spawn(mock, "--exact mock_window", label);
+        let wb = find(&b, w!("Qt51514QWindowIcon"));
+        SetWindowPos(
+            wb,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        send(wb, MOCK_ACCOUNT, 2, 0x808080);
+        send(host, WM_COMMAND, 103, 0);
+        wait_for("second wechat grayscale placeholder cached", || {
+            list_count(host) == 1 && is_gray(avatar_color(0))
+        });
+        send(wb, MOCK_ACCOUNT, 2, 0xed1818);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("docked wechat refreshes cached grayscale placeholder", || {
+            in_host(host, wb) && avatar_color(0) == 0x1818ed
+        });
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(b);
+        let _ = fs::remove_file(exe.with_extension("json"));
     });
 }

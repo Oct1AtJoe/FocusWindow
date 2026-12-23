@@ -575,6 +575,7 @@ fn account_notes_persist_across_offline_and_restart() {
         avatar_path: None,
         account_avatar: None,
         avatar_probe_at: None,
+        avatar_rechecks_left: 0,
         focus: null_mut(),
         badge: false,
         badge_count: 0,

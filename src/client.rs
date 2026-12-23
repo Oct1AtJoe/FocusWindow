@@ -300,6 +300,7 @@ pub struct Client {
     pub avatar_path: Option<String>,
     pub account_avatar: Option<Arc<Avatar>>,
     pub avatar_probe_at: Option<Instant>,
+    pub avatar_rechecks_left: u8,
     pub focus: HWND,
     pub badge: bool,
     pub badge_count: u32,
@@ -558,6 +559,7 @@ pub unsafe fn discover() -> Vec<Client> {
                     avatar_path: None,
                     account_avatar: None,
                     avatar_probe_at: None,
+                    avatar_rechecks_left: 0,
                     focus: null_mut(),
                     count: 0,
                     badge: false,
@@ -1782,6 +1784,28 @@ pub(crate) fn extract_avatar(
 }
 
 impl Avatar {
+    pub fn is_achromatic(&self) -> bool {
+        if self.side == 0 || self.pixels.len() < self.side * self.side * 4 {
+            return true;
+        }
+        let pad = (self.side / 5).max(1).min(self.side / 2);
+        let end = self.side.saturating_sub(pad).max(pad + 1).min(self.side);
+        let (mut total, mut colorful) = (0usize, 0usize);
+        for y in pad..end {
+            for x in pad..end {
+                let p = (y * self.side + x) * 4;
+                let b = self.pixels[p];
+                let g = self.pixels[p + 1];
+                let r = self.pixels[p + 2];
+                total += 1;
+                if r.max(g).max(b) - r.min(g).min(b) > 14 {
+                    colorful += 1;
+                }
+            }
+        }
+        total == 0 || colorful * 20 <= total
+    }
+
     pub fn circle(&self, dim: usize) -> Vec<u8> {
         let src_w = self.side;
         let src = &self.pixels;
@@ -3489,4 +3513,35 @@ fn post_client_click_pairs_button_up_on_normal_and_cancel_paths() {
         let g3 = cancel_focus_unread();
         assert!(!post_client_click(child, br, g3, scope));
     }
+}
+
+#[test]
+fn avatar_is_achromatic_distinguishes_grayscale_and_color() {
+    let make_bgra = |bg: [u8; 3], fg: [u8; 3]| -> Avatar {
+        let side = 36usize;
+        let mut buf = vec![0u8; side * side * 4];
+        for y in 0..side {
+            for x in 0..side {
+                let p = (y * side + x) * 4;
+                let head = (x as i32 - 18).pow(2) + (y as i32 - 13).pow(2) <= 25;
+                let body = y >= 22 && (9..27).contains(&x);
+                let c = if head || body { fg } else { bg };
+                buf[p] = c[0];
+                buf[p + 1] = c[1];
+                buf[p + 2] = c[2];
+                buf[p + 3] = 255;
+            }
+        }
+        extract_avatar(&buf, side, side, 0, 0, side, side, Kind::WeChat)
+            .expect("avatar should extract")
+    };
+    // 微信默认灰色人像占位图：纯灰底 + 浅灰/白人像剪影
+    let gray_placeholder = make_bgra([212, 212, 212], [250, 250, 250]);
+    assert!(gray_placeholder.is_achromatic());
+    // 略带轻微偏色的灰阶占位（最大通道差 <= 14）仍判为灰阶
+    let warm_gray = make_bgra([205, 210, 215], [140, 144, 148]);
+    assert!(warm_gray.is_achromatic());
+    // 真实彩色头像（BGR 红色/蓝色等，通道差 > 14）判为非灰阶
+    let color_avatar = make_bgra([24, 24, 237], [255, 255, 255]);
+    assert!(!color_avatar.is_achromatic());
 }

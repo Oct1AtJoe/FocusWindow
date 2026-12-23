@@ -1217,7 +1217,7 @@ impl App {
                 {
                     self.clients[i].activate();
                     let c = &mut self.clients[i];
-                    if c.account.is_none()
+                    if (c.account.is_none() && c.avatar_probe_at.is_none())
                         || (c.badge_mode == desktop::BadgeMode::Account && c.account_avatar.is_none())
                     {
                         c.avatar_probe_at = Some(Instant::now() + Duration::from_millis(100));
@@ -1546,7 +1546,7 @@ impl App {
             self.clients[i].activate();
             // 仅当账号或有效头像缺失时才在切号后补采，已有账号与头像后切号不再重复全树 UIA ProbeAccount。
             let c = &mut self.clients[i];
-            if c.account.is_none()
+            if (c.account.is_none() && c.avatar_probe_at.is_none())
                 || (c.badge_mode == desktop::BadgeMode::Account && c.account_avatar.is_none())
             {
                 c.avatar_probe_at = Some(Instant::now() + Duration::from_millis(100));
@@ -1682,8 +1682,7 @@ impl App {
         for c in &mut self.clients {
             let need_account = c.account.is_none() && c.account_probes < 8;
             // 后台账号也要补采，但不能从重叠的桌面位置取图。
-            let need_avatar = c.badge_mode == desktop::BadgeMode::Account
-                && c.avatar_probe_at.map_or(c.account_avatar.is_none(), |due| now >= due)
+            let need_avatar = prepare_avatar_probe(c, now)
                 && IsIconic(c.hwnd) == 0
                 && IsWindowVisible(c.hwnd) != 0
                 && IsIconic(GetAncestor(c.hwnd, GA_ROOT)) == 0;
@@ -1704,7 +1703,7 @@ impl App {
                     c.account_probes += 1;
                 }
                 if need_avatar {
-                    c.avatar_probe_at = avatar_at;
+                    record_avatar_probe_sent(c, avatar_at);
                 }
             }
         }
@@ -1715,6 +1714,7 @@ impl App {
         let mut ui_changed = false;
         let mut sort_needed = false;
         let mut save_needed = false;
+        let now = Instant::now();
         while let Ok(res) = self.account_rx.try_recv() {
             // id 跨接入保持不变，销毁后即使 HWND 和 PID 被复用也不会串号。
             let Some(i) = self
@@ -1728,13 +1728,11 @@ impl App {
             if c.account.is_some() && res.account.is_some() && c.account != res.account {
                 // 同一窗口重新登录时，旧账号的图不能留给新账号。
                 ui_changed |= c.account_avatar.take().is_some();
+                c.avatar_rechecks_left = 0;
+                c.avatar_probe_at = None;
             }
             if let Some(avatar) = res.avatar {
-                c.avatar_probe_at = None;
-                if c.account_avatar.as_deref() != Some(&avatar) {
-                    c.account_avatar = Some(std::sync::Arc::new(avatar));
-                    ui_changed = true;
-                }
+                ui_changed |= apply_avatar_update(c, avatar, now);
             }
             if let Some(account) = res.account {
                 if self.clients[i].account.as_deref() != Some(account.as_str()) {
@@ -1820,7 +1818,7 @@ impl App {
             }
             match self.clients[i].attach(host) {
                 Ok(()) => {
-                    self.clients[i].avatar_probe_at = None;
+                    schedule_avatar_recheck_on_dock(&mut self.clients[i], Instant::now());
                     ok_count += 1;
                     if first_new.is_none() {
                         first_new = Some(i);
@@ -1897,7 +1895,7 @@ impl App {
             self.show_toast(msg);
             return false;
         }
-        self.clients[idx].avatar_probe_at = None;
+        schedule_avatar_recheck_on_dock(&mut self.clients[idx], Instant::now());
         self.settings.remember(&self.clients);
         self.save();
         self.refresh_list();
@@ -3916,7 +3914,10 @@ unsafe fn run_pending_modal(host: HWND) {
                                     app.settings.remember(&app.clients);
                                     app.save();
                                     if res.mode == desktop::BadgeMode::Account {
-                                        app.clients[idx].avatar_probe_at = Some(Instant::now());
+                                        schedule_manual_avatar_refresh(
+                                            &mut app.clients[idx],
+                                            Instant::now(),
+                                        );
                                         app.probe_accounts();
                                     }
                                     app.refresh_list();
@@ -4580,6 +4581,80 @@ fn next_free_number(clients: &[Client]) -> usize {
         .unwrap()
 }
 
+fn prepare_avatar_probe(c: &mut Client, now: Instant) -> bool {
+    if c.badge_mode != desktop::BadgeMode::Account {
+        return false;
+    }
+    if c.account_avatar.is_none() {
+        return c.avatar_probe_at.is_none_or(|due| now >= due);
+    }
+    if c.avatar_probe_at.is_some_and(|due| now >= due) {
+        if c.avatar_rechecks_left == 0 {
+            c.avatar_probe_at = None;
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+fn record_avatar_probe_sent(c: &mut Client, avatar_at: Option<Instant>) {
+    if c.account_avatar.is_some() {
+        c.avatar_rechecks_left = c.avatar_rechecks_left.saturating_sub(1);
+    }
+    c.avatar_probe_at = avatar_at;
+}
+
+fn apply_avatar_update(c: &mut Client, avatar: client::Avatar, now: Instant) -> bool {
+    let first_capture = c.account_avatar.is_none();
+    let achromatic = avatar.is_achromatic();
+    let mut changed = false;
+    if c.account_avatar.as_deref() != Some(&avatar) {
+        c.account_avatar = Some(std::sync::Arc::new(avatar));
+        changed = true;
+    }
+    if first_capture {
+        if achromatic {
+            c.avatar_rechecks_left = 2;
+            c.avatar_probe_at = Some(now + Duration::from_secs(2));
+        } else {
+            c.avatar_rechecks_left = 1;
+            c.avatar_probe_at = Some(now + Duration::from_secs(3));
+        }
+    } else if !achromatic {
+        c.avatar_rechecks_left = 0;
+        c.avatar_probe_at = None;
+    } else if c.avatar_rechecks_left > 0 {
+        c.avatar_probe_at = Some(now + Duration::from_secs(4));
+    } else {
+        c.avatar_probe_at = None;
+    }
+    changed
+}
+
+fn schedule_avatar_recheck_on_dock(c: &mut Client, now: Instant) {
+    if c.account_avatar.is_none() {
+        c.avatar_probe_at = None;
+    } else {
+        let min_rechecks = if c
+            .account_avatar
+            .as_deref()
+            .is_some_and(client::Avatar::is_achromatic)
+        {
+            2
+        } else {
+            1
+        };
+        c.avatar_rechecks_left = c.avatar_rechecks_left.max(min_rechecks);
+        c.avatar_probe_at = Some(now + Duration::from_millis(200));
+    }
+}
+
+fn schedule_manual_avatar_refresh(c: &mut Client, now: Instant) {
+    c.avatar_rechecks_left = c.avatar_rechecks_left.max(1);
+    c.avatar_probe_at = Some(now);
+}
+
 fn main() {
     unsafe {
         run();
@@ -4618,6 +4693,7 @@ fn test_client(number: usize) -> Client {
         avatar_path: None,
         account_avatar: None,
         avatar_probe_at: None,
+        avatar_rechecks_left: 0,
         focus: null_mut(),
         badge: false,
         badge_count: 0,
@@ -4717,4 +4793,92 @@ fn fit_retry_budget_stops_at_max() {
     }
     assert_eq!(next_fit_retry(retries, FIT_MAX_RETRIES, true), None);
     assert_eq!(next_fit_retry(0, FIT_MAX_RETRIES, false), None);
+}
+
+#[test]
+fn avatar_recheck_budget_and_convergence() {
+    let make_avatar = |bg: [u8; 3], fg: [u8; 3]| -> client::Avatar {
+        let side = 36usize;
+        let mut buf = vec![0u8; side * side * 4];
+        for y in 0..side {
+            for x in 0..side {
+                let p = (y * side + x) * 4;
+                let head = (x as i32 - 18).pow(2) + (y as i32 - 13).pow(2) <= 25;
+                let body = y >= 22 && (9..27).contains(&x);
+                let c = if head || body { fg } else { bg };
+                buf[p] = c[0];
+                buf[p + 1] = c[1];
+                buf[p + 2] = c[2];
+                buf[p + 3] = 255;
+            }
+        }
+        client::extract_avatar(&buf, side, side, 0, 0, side, side, client::Kind::WeChat)
+            .expect("avatar should extract")
+    };
+    let gray = || make_avatar([128, 128, 128], [255, 255, 255]);
+    let color = || make_avatar([24, 24, 237], [255, 255, 255]);
+    let t0 = Instant::now();
+
+    // 1) 灰阶首次捕获排 2 次复核，后续变彩色立即收敛清零。
+    let mut c = test_client(1);
+    assert!(apply_avatar_update(&mut c, gray(), t0));
+    assert_eq!(c.avatar_rechecks_left, 2);
+    assert_eq!(c.avatar_probe_at, Some(t0 + Duration::from_secs(2)));
+    let t1 = t0 + Duration::from_secs(2);
+    assert!(!prepare_avatar_probe(&mut c, t0 + Duration::from_secs(1)));
+    assert!(prepare_avatar_probe(&mut c, t1));
+    record_avatar_probe_sent(&mut c, Some(t1 + Duration::from_secs(2)));
+    assert_eq!(c.avatar_rechecks_left, 1);
+    assert!(apply_avatar_update(&mut c, color(), t1));
+    assert_eq!(c.avatar_rechecks_left, 0);
+    assert_eq!(c.avatar_probe_at, None);
+    assert!(!prepare_avatar_probe(&mut c, t1 + Duration::from_secs(10)));
+
+    // 2) 纯黑白真头像耗尽 2 次预算后置 None，不再轮询。
+    let mut bw = test_client(2);
+    assert!(apply_avatar_update(&mut bw, gray(), t0));
+    let t1 = t0 + Duration::from_secs(2);
+    assert!(prepare_avatar_probe(&mut bw, t1));
+    record_avatar_probe_sent(&mut bw, Some(t1 + Duration::from_secs(2)));
+    assert!(!apply_avatar_update(&mut bw, gray(), t1));
+    assert_eq!(bw.avatar_rechecks_left, 1);
+    assert_eq!(bw.avatar_probe_at, Some(t1 + Duration::from_secs(4)));
+    let t2 = t1 + Duration::from_secs(4);
+    assert!(prepare_avatar_probe(&mut bw, t2));
+    record_avatar_probe_sent(&mut bw, Some(t2 + Duration::from_secs(2)));
+    assert_eq!(bw.avatar_rechecks_left, 0);
+    assert!(!apply_avatar_update(&mut bw, gray(), t2));
+    assert_eq!(bw.avatar_probe_at, None);
+    assert!(!prepare_avatar_probe(&mut bw, t2 + Duration::from_secs(10)));
+
+    // 3) 后台丢包/返回 None 扣完预算后自动清 None 停止，不死循环。
+    let mut dropped = test_client(3);
+    assert!(apply_avatar_update(&mut dropped, gray(), t0));
+    let t1 = t0 + Duration::from_secs(2);
+    assert!(prepare_avatar_probe(&mut dropped, t1));
+    record_avatar_probe_sent(&mut dropped, Some(t1 + Duration::from_secs(2)));
+    assert_eq!(dropped.avatar_rechecks_left, 1);
+    let t2 = t1 + Duration::from_secs(2);
+    assert!(prepare_avatar_probe(&mut dropped, t2));
+    record_avatar_probe_sent(&mut dropped, Some(t2 + Duration::from_secs(2)));
+    assert_eq!(dropped.avatar_rechecks_left, 0);
+    let t3 = t2 + Duration::from_secs(2);
+    assert!(!prepare_avatar_probe(&mut dropped, t3));
+    assert_eq!(dropped.avatar_probe_at, None);
+
+    // 4) 接入后对已缓存灰阶图重排 2 次复核，且手动切回 BadgeMode::Account 仍立即刷新。
+    schedule_avatar_recheck_on_dock(&mut bw, t3);
+    assert_eq!(bw.avatar_rechecks_left, 2);
+    assert_eq!(bw.avatar_probe_at, Some(t3 + Duration::from_millis(200)));
+    assert!(prepare_avatar_probe(&mut bw, t3 + Duration::from_millis(200)));
+
+    let mut manual = test_client(4);
+    assert!(apply_avatar_update(&mut manual, color(), t0));
+    manual.avatar_rechecks_left = 0;
+    manual.avatar_probe_at = None;
+    schedule_manual_avatar_refresh(&mut manual, t3);
+    assert_eq!(manual.avatar_rechecks_left, 1);
+    assert!(prepare_avatar_probe(&mut manual, t3));
+    record_avatar_probe_sent(&mut manual, Some(t3 + Duration::from_secs(2)));
+    assert_eq!(manual.avatar_rechecks_left, 0);
 }
