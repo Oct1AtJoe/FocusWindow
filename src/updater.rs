@@ -18,10 +18,16 @@ use windows_sys::Win32::{
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[allow(dead_code)]
 pub const DEFAULT_RELEASE_API: &str =
     "https://api.github.com/repos/Oct1AtJoe/FocusWindow/releases/latest";
 pub const DEFAULT_RELEASE_PAGE: &str =
     "https://github.com/Oct1AtJoe/FocusWindow/releases/latest";
+const GITHUB_WEB_ORIGIN: &str = "https://github.com";
+const GITHUB_API_TAGS_BASE: &str =
+    "https://api.github.com/repos/Oct1AtJoe/FocusWindow/releases/tags";
+const GITHUB_EXPANDED_ASSETS_BASE: &str =
+    "https://github.com/Oct1AtJoe/FocusWindow/releases/expanded_assets";
 pub const UPDATE_EVENT: u32 = WM_APP + 21;
 
 const ASSET_NAME: &str = "FocusWindow.exe";
@@ -604,6 +610,7 @@ unsafe fn open_winhttp_request(
     url: &str,
     headers: &str,
     receive_timeout_ms: i32,
+    follow_redirects: bool,
 ) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle, u32), UpdateError> {
     let parsed = crack_url(url)?;
     let agent = wide(&format!("FocusWindow/{CURRENT_VERSION}"));
@@ -637,13 +644,26 @@ unsafe fn open_winhttp_request(
         return Err(winhttp_last_err("创建请求失败"));
     }
     let _ = WinHttpSetTimeouts(request.0, 10_000, 10_000, 15_000, receive_timeout_ms);
-    let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    let _ = WinHttpSetOption(
-        request.0,
-        WINHTTP_OPTION_REDIRECT_POLICY,
-        (&policy as *const u32).cast(),
-        size_of::<u32>() as u32,
-    );
+    if follow_redirects {
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        let _ = WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&policy as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+    } else {
+        let disable: u32 = WINHTTP_DISABLE_REDIRECTS;
+        if WinHttpSetOption(
+            request.0,
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            (&disable as *const u32).cast(),
+            size_of::<u32>() as u32,
+        ) == 0
+        {
+            return Err(winhttp_last_err("配置重定向选项失败"));
+        }
+    }
     let wheaders: Vec<u16> = headers.encode_utf16().collect();
     let (hdr_ptr, hdr_len) = if wheaders.is_empty() {
         (null(), 0)
@@ -673,7 +693,7 @@ unsafe fn open_winhttp_request(
 }
 
 unsafe fn query_header_string(req: *mut c_void, level: u32) -> Option<String> {
-    let mut buf = [0u16; 256];
+    let mut buf = [0u16; 1024];
     let mut bytes = (buf.len() * 2) as u32;
     if WinHttpQueryHeaders(
         req,
@@ -692,7 +712,154 @@ unsafe fn query_header_string(req: *mut c_void, level: u32) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-pub fn check_release(
+unsafe fn read_winhttp_body(req: *mut c_void) -> Result<Vec<u8>, UpdateError> {
+    let mut body = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let mut read = 0u32;
+        if WinHttpReadData(req, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read) == 0 {
+            return Err(winhttp_last_err("读取版本信息失败"));
+        }
+        if read == 0 {
+            break;
+        }
+        if body.len().saturating_add(read as usize) > MAX_API_BYTES {
+            return Err(UpdateError::InvalidResponse("响应体积过大".into()));
+        }
+        body.extend_from_slice(&buf[..read as usize]);
+    }
+    Ok(body)
+}
+
+fn parse_tag_from_location(location: &str) -> Option<String> {
+    let clean = location.split('#').next()?.split('?').next()?.trim_end_matches('/');
+    let (_, tag) = clean.rsplit_once("/releases/tag/")?;
+    if tag.is_empty() || tag.contains('/') {
+        return None;
+    }
+    Some(tag.to_owned())
+}
+
+fn resolve_url(origin: &str, href: &str) -> String {
+    if href.starts_with("https://") || href.starts_with("http://") {
+        href.to_owned()
+    } else if href.starts_with('/') {
+        format!("{}{href}", origin.trim_end_matches('/'))
+    } else {
+        format!("{}/{href}", origin.trim_end_matches('/'))
+    }
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
+fn rfind_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len()).rposition(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
+fn find_sha256_in_fragment(fragment: &str) -> Option<String> {
+    let mut offset = 0usize;
+    while let Some(rel) = find_ascii_ci(&fragment[offset..], "sha256:") {
+        let start = offset + rel + 7;
+        let rest = &fragment[start..];
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 64
+            && bytes[..64].iter().all(u8::is_ascii_hexdigit)
+            && bytes.get(64).is_none_or(|b| !b.is_ascii_hexdigit())
+        {
+            return Some(rest[..64].to_ascii_lowercase());
+        }
+        offset = start;
+    }
+    None
+}
+
+/// 从 GitHub `releases/expanded_assets/<tag>` HTML 片段中精准匹配 `FocusWindow.exe`
+/// 下载链接，并在同一资产项范围内提取对应的 `sha256:<64 hex>`（防止多资产串用）。
+fn parse_expanded_assets_html(
+    html: &str,
+    tag: &str,
+    download_origin: &str,
+) -> Result<(String, Option<String>), UpdateError> {
+    let expected_suffix = format!("/releases/download/{tag}/{ASSET_NAME}");
+    let mut search_from = 0usize;
+    let mut matched: Option<(usize, usize, String)> = None;
+
+    while let Some(rel) = find_ascii_ci(&html[search_from..], "href=") {
+        let attr_pos = search_from + rel;
+        let val_start = attr_pos + 5;
+        let Some(quote) = html.as_bytes().get(val_start).copied() else {
+            break;
+        };
+        if quote != b'"' && quote != b'\'' {
+            search_from = val_start;
+            continue;
+        }
+        let inner_start = val_start + 1;
+        let Some(end_rel) = html[inner_start..].find(quote as char) else {
+            break;
+        };
+        let href = html[inner_start..inner_start + end_rel].trim();
+        let href_end = inner_start + end_rel + 1;
+        let href_path = href.split('#').next().unwrap_or(href).split('?').next().unwrap_or(href);
+        if href_path.ends_with(&expected_suffix) {
+            matched = Some((attr_pos, href_end, resolve_url(download_origin, href)));
+            break;
+        }
+        search_from = href_end;
+    }
+
+    let Some((href_pos, href_end, download_url)) = matched else {
+        return Err(UpdateError::NoWindowsAsset);
+    };
+
+    // 向后截断到当前 </li>、下一个 <li 或下一个 /releases/download/，绝不跨资产读取 sha256。
+    let tail = &html[href_end..];
+    let mut end_rel = tail.len();
+    for marker in ["</li>", "<li", "/releases/download/"] {
+        if let Some(pos) = find_ascii_ci(tail, marker) {
+            end_rel = end_rel.min(pos);
+        }
+    }
+    let after_slice = &tail[..end_rel];
+    let mut sha256 = find_sha256_in_fragment(after_slice);
+
+    // 兜底：若未来页面将 digest 放到同一 <li> 内链接之前，仅在未闭合的同一 <li> 内向前查找。
+    if sha256.is_none() {
+        let before = &html[..href_pos];
+        if let Some(li_open) = rfind_ascii_ci(before, "<li") {
+            let inside_li = &before[li_open..];
+            if find_ascii_ci(inside_li, "</li>").is_none()
+                && find_ascii_ci(inside_li, "/releases/download/").is_none()
+            {
+                sha256 = find_sha256_in_fragment(inside_li);
+            }
+        }
+    }
+
+    Ok((download_url, sha256))
+}
+
+fn check_release_api(
     api_url: &str,
     etag: Option<&str>,
     current_version: &str,
@@ -704,7 +871,8 @@ pub fn check_release(
         headers.push_str("\r\n");
     }
     unsafe {
-        let (_session, _connect, req, status) = open_winhttp_request(api_url, &headers, 15_000)?;
+        let (_session, _connect, req, status) =
+            open_winhttp_request(api_url, &headers, 15_000, true)?;
         if status == 304 {
             return Ok(CheckOutcome::NotModified);
         }
@@ -715,23 +883,104 @@ pub fn check_release(
             return Err(UpdateError::Network(format!("HTTP {status}")));
         }
         let next_etag = query_header_string(req.0, WINHTTP_QUERY_ETAG);
-        let mut body = Vec::new();
-        let mut buf = [0u8; 8192];
-        loop {
-            let mut read = 0u32;
-            if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read) == 0 {
-                return Err(winhttp_last_err("读取版本信息失败"));
-            }
-            if read == 0 {
-                break;
-            }
-            if body.len().saturating_add(read as usize) > MAX_API_BYTES {
-                return Err(UpdateError::InvalidResponse("响应体积过大".into()));
-            }
-            body.extend_from_slice(&buf[..read as usize]);
-        }
+        let body = read_winhttp_body(req.0)?;
         parse_release_json(&body, current_version, next_etag)
     }
+}
+
+fn check_release_via_redirect(
+    latest_url: &str,
+    api_tags_base: &str,
+    expanded_assets_base: &str,
+    download_origin: &str,
+    current_version: &str,
+) -> Result<CheckOutcome, UpdateError> {
+    let current = Version::parse(current_version)
+        .ok_or_else(|| UpdateError::InvalidResponse("当前版本号格式异常".into()))?;
+
+    let (tag, html_url) = unsafe {
+        let (_session, _connect, req, status) =
+            open_winhttp_request(latest_url, "Accept: text/html\r\n", 15_000, false)?;
+        if status == 403 || status == 429 {
+            return Err(UpdateError::RateLimited);
+        }
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Err(UpdateError::Network(format!("HTTP {status}")));
+        }
+        let location = query_header_string(req.0, WINHTTP_QUERY_LOCATION)
+            .ok_or_else(|| UpdateError::InvalidResponse("缺少版本重定向地址".into()))?;
+        let tag = parse_tag_from_location(&location)
+            .ok_or_else(|| UpdateError::InvalidResponse("无法从重定向地址解析最新版本号".into()))?;
+        let clean_loc = location
+            .split('#')
+            .next()
+            .unwrap_or(&location)
+            .split('?')
+            .next()
+            .unwrap_or(&location);
+        (tag, resolve_url(download_origin, clean_loc))
+    };
+
+    let remote = Version::parse(&tag)
+        .ok_or_else(|| UpdateError::InvalidResponse(format!("无法解析版本号 {tag}")))?;
+    if !is_newer_stable(&remote, &current) {
+        return Ok(CheckOutcome::UpToDate {
+            latest_tag: tag,
+            etag: None,
+        });
+    }
+
+    // 确有新版本：先尝试 GitHub API 获取完整元数据（含 size/digest），受限或非 200 时自动降级 expanded_assets。
+    let api_url = format!("{}/{tag}", api_tags_base.trim_end_matches('/'));
+    match check_release_api(&api_url, None, current_version) {
+        Ok(outcome) => return Ok(outcome),
+        Err(UpdateError::NoWindowsAsset) => return Err(UpdateError::NoWindowsAsset),
+        Err(_) => {}
+    }
+
+    let expanded_url = format!("{}/{tag}", expanded_assets_base.trim_end_matches('/'));
+    let body = unsafe {
+        let (_session, _connect, req, status) =
+            open_winhttp_request(&expanded_url, "Accept: text/html\r\n", 15_000, true)?;
+        if status == 403 || status == 429 {
+            return Err(UpdateError::RateLimited);
+        }
+        if status != 200 {
+            return Err(UpdateError::Network(format!("HTTP {status}")));
+        }
+        read_winhttp_body(req.0)?
+    };
+    let html = String::from_utf8_lossy(&body);
+    let (download_url, sha256) = parse_expanded_assets_html(&html, &tag, download_origin)?;
+    Ok(CheckOutcome::UpdateAvailable {
+        info: ReleaseInfo {
+            tag,
+            version: remote.normalized(),
+            html_url,
+            body: String::new(),
+            download_url,
+            asset_size: 0,
+            sha256,
+        },
+        etag: None,
+    })
+}
+
+pub fn check_release(
+    api_url: &str,
+    etag: Option<&str>,
+    current_version: &str,
+) -> Result<CheckOutcome, UpdateError> {
+    if api_url == DEFAULT_RELEASE_PAGE {
+        return check_release_via_redirect(
+            DEFAULT_RELEASE_PAGE,
+            GITHUB_API_TAGS_BASE,
+            GITHUB_EXPANDED_ASSETS_BASE,
+            GITHUB_WEB_ORIGIN,
+            current_version,
+        );
+    }
+    check_release_api(api_url, etag, current_version)
 }
 
 pub fn download_and_verify<F>(
@@ -766,8 +1015,12 @@ where
         return Err(UpdateError::Cancelled);
     }
     unsafe {
-        let (_session, _connect, req, status) =
-            open_winhttp_request(&info.download_url, "Accept: application/octet-stream\r\n", 30_000)?;
+        let (_session, _connect, req, status) = open_winhttp_request(
+            &info.download_url,
+            "Accept: application/octet-stream\r\n",
+            30_000,
+            true,
+        )?;
         if status == 403 || status == 429 {
             return Err(UpdateError::RateLimited);
         }
@@ -823,9 +1076,14 @@ where
         if cancel.load(Ordering::Relaxed) {
             return Err(UpdateError::Cancelled);
         }
-        if info.asset_size > 0 && downloaded != info.asset_size {
+        let expected_size = if info.asset_size > 0 {
+            info.asset_size
+        } else {
+            header_len
+        };
+        if expected_size > 0 && downloaded != expected_size {
             return Err(UpdateError::SizeMismatch {
-                expected: info.asset_size,
+                expected: expected_size,
                 actual: downloaded,
             });
         }
@@ -1380,6 +1638,315 @@ mod tests {
         let err = download_and_verify(&bad_pe, &dir, &cancel, |_, _| {}).unwrap_err();
         assert!(matches!(err, UpdateError::InvalidPe64(_)));
         assert!(!dir.join("FocusWindow.exe.new").exists());
+
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirect_location_and_expanded_assets_html_parsing() {
+        assert_eq!(
+            parse_tag_from_location("https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.2.0"),
+            Some("v1.2.0".into())
+        );
+        assert_eq!(
+            parse_tag_from_location("/Oct1AtJoe/FocusWindow/releases/tag/v1.3.0/?ref=latest#top"),
+            Some("v1.3.0".into())
+        );
+        assert_eq!(
+            parse_tag_from_location("https://github.com/Oct1AtJoe/FocusWindow/releases"),
+            None
+        );
+
+        let mac_hash = "1".repeat(64);
+        let win_hash = "a".repeat(64);
+
+        // 多资产：macOS 在前、FocusWindow.exe 在后（含绝对 URL），精准取 FocusWindow.exe 摘要
+        let html = format!(
+            r#"<ul>
+                <li class="Box-row">
+                    <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow-macOS.zip">mac</a>
+                    <clipboard-copy value="sha256:{mac_hash}" aria-label="Copy to clipboard digest for FocusWindow-macOS.zip"></clipboard-copy>
+                </li>
+                <li class="Box-row">
+                    <a href="https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe">win</a>
+                    <clipboard-copy value="sha256:{win_hash}" aria-label="Copy to clipboard digest for FocusWindow.exe"></clipboard-copy>
+                </li>
+            </ul>"#
+        );
+        let (url, sha) = parse_expanded_assets_html(&html, "v1.3.0", "https://github.com").unwrap();
+        assert_eq!(
+            url,
+            "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe"
+        );
+        assert_eq!(sha.as_deref(), Some(win_hash.as_str()));
+
+        // FocusWindow.exe 无 sha256 但紧随其后的 macOS 资产有 sha256：绝不串用
+        let html_no_win_hash = format!(
+            r#"<ul>
+                <li class="Box-row">
+                    <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe">win</a>
+                </li>
+                <li class="Box-row">
+                    <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow-macOS.zip">mac</a>
+                    <clipboard-copy value="sha256:{mac_hash}"></clipboard-copy>
+                </li>
+            </ul>"#
+        );
+        let (url, sha) =
+            parse_expanded_assets_html(&html_no_win_hash, "v1.3.0", "https://github.com").unwrap();
+        assert_eq!(
+            url,
+            "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe"
+        );
+        assert_eq!(sha, None);
+
+        // 仅含 .sha256 后缀文件时不得误判为 FocusWindow.exe
+        let html_only_sig = r#"<ul><li><a href="/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe.sha256">sig</a></li></ul>"#;
+        assert_eq!(
+            parse_expanded_assets_html(html_only_sig, "v1.3.0", "https://github.com"),
+            Err(UpdateError::NoWindowsAsset)
+        );
+    }
+
+    #[test]
+    fn winhttp_redirect_check_skips_api_when_up_to_date_and_falls_back_on_403() {
+        use std::sync::atomic::AtomicUsize;
+
+        let payload = minimal_pe64(&vec![0x3Cu8; 16 * 1024]);
+        let win_hash = sha256_bytes(&payload).unwrap();
+        let mac_hash = "f".repeat(64);
+        assert_ne!(win_hash, mac_hash);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_ua = format!("FocusWindow/{CURRENT_VERSION}");
+
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let expanded_hits = Arc::new(AtomicUsize::new(0));
+
+        let server_api_hits = api_hits.clone();
+        let server_expanded_hits = expanded_hits.clone();
+        let server_payload = payload.clone();
+        let server_win_hash = win_hash.clone();
+        let server_mac_hash = mac_hash.clone();
+        let server_ua = expected_ua.clone();
+
+        // 预期请求总数：
+        // 1) latest-up-to-date (302 v1.2.0) -> 1 次
+        // 2) latest-prerelease (302 v1.3.0-rc.1) -> 1 次
+        // 3) latest-v130 (302 v1.3.0) + api 403 + expanded_assets v1.3.0 + download -> 4 次
+        // 4) latest-v140 (302 v1.4.0) + api 403 + expanded_assets v1.4.0 (无 sha256) + download -> 4 次
+        let server = std::thread::spawn(move || {
+            for _ in 0..10 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let mut ua = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.eq_ignore_ascii_case("User-Agent") {
+                            ua = Some(v.trim().to_owned());
+                        }
+                    }
+                }
+                assert_eq!(ua.as_deref(), Some(server_ua.as_str()));
+
+                let resp_bytes: Vec<u8> = match path.as_str() {
+                    "/latest-same" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/Oct1AtJoe/FocusWindow/releases/tag/v1.2.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                    "/latest-pre" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/Oct1AtJoe/FocusWindow/releases/tag/v1.3.0-rc.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                    "/latest-v130" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/Oct1AtJoe/FocusWindow/releases/tag/v1.3.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                    "/latest-v140" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/Oct1AtJoe/FocusWindow/releases/tag/v1.4.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                    "/releases/tags/v1.3.0" | "/releases/tags/v1.4.0" => {
+                        server_api_hits.fetch_add(1, Ordering::SeqCst);
+                        "HTTP/1.1 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .as_bytes()
+                            .to_vec()
+                    }
+                    "/releases/expanded_assets/v1.3.0" => {
+                        server_expanded_hits.fetch_add(1, Ordering::SeqCst);
+                        let html = format!(
+                            r#"<ul>
+                                <li class="Box-row">
+                                    <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow-macOS.zip">FocusWindow-macOS.zip</a>
+                                    <clipboard-copy value="sha256:{server_mac_hash}" aria-label="Copy to clipboard digest for FocusWindow-macOS.zip"></clipboard-copy>
+                                </li>
+                                <li class="Box-row">
+                                    <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe">FocusWindow.exe</a>
+                                    <clipboard-copy value="sha256:{server_win_hash}" aria-label="Copy to clipboard digest for FocusWindow.exe"></clipboard-copy>
+                                </li>
+                            </ul>"#
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        )
+                        .into_bytes()
+                    }
+                    "/releases/expanded_assets/v1.4.0" => {
+                        server_expanded_hits.fetch_add(1, Ordering::SeqCst);
+                        let html = format!(
+                            r#"<ul>
+                                <li class="Box-row">
+                                    <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.4.0/FocusWindow.exe">FocusWindow.exe</a>
+                                </li>
+                                <li class="Box-row">
+                                    <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.4.0/FocusWindow-macOS.zip">FocusWindow-macOS.zip</a>
+                                    <clipboard-copy value="sha256:{server_mac_hash}"></clipboard-copy>
+                                </li>
+                            </ul>"#
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            html.len(),
+                            html
+                        )
+                        .into_bytes()
+                    }
+                    "/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe"
+                    | "/Oct1AtJoe/FocusWindow/releases/download/v1.4.0/FocusWindow.exe" => {
+                        let mut out = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            server_payload.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(&server_payload);
+                        out
+                    }
+                    other => panic!("unexpected mock path: {other}"),
+                };
+                let _ = stream.write_all(&resp_bytes);
+                let _ = stream.flush();
+            }
+        });
+
+        let origin = format!("http://127.0.0.1:{port}");
+        let api_base = format!("{origin}/releases/tags");
+        let expanded_base = format!("{origin}/releases/expanded_assets");
+
+        // 1) 同版本 302 -> UpToDate 且未请求 API / expanded_assets
+        let out = check_release_via_redirect(
+            &format!("{origin}/latest-same"),
+            &api_base,
+            &expanded_base,
+            &origin,
+            "1.2.0",
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            CheckOutcome::UpToDate {
+                latest_tag: "v1.2.0".into(),
+                etag: None,
+            }
+        );
+        assert_eq!(api_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(expanded_hits.load(Ordering::SeqCst), 0);
+
+        // 2) prerelease 302 -> UpToDate 且未请求 API
+        let out = check_release_via_redirect(
+            &format!("{origin}/latest-pre"),
+            &api_base,
+            &expanded_base,
+            &origin,
+            "1.2.0",
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            CheckOutcome::UpToDate {
+                latest_tag: "v1.3.0-rc.1".into(),
+                etag: None,
+            }
+        );
+        assert_eq!(api_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(expanded_hits.load(Ordering::SeqCst), 0);
+
+        // 3) 新版本 v1.3.0 + API 403 -> 自动降级 expanded_assets，精准提取 FocusWindow.exe 的 URL 与 sha256
+        let info_v130 = match check_release_via_redirect(
+            &format!("{origin}/latest-v130"),
+            &api_base,
+            &expanded_base,
+            &origin,
+            "1.2.0",
+        )
+        .unwrap()
+        {
+            CheckOutcome::UpdateAvailable { info, .. } => info,
+            other => panic!("expected UpdateAvailable, got {other:?}"),
+        };
+        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(expanded_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(info_v130.tag, "v1.3.0");
+        assert_eq!(info_v130.version, "1.3.0");
+        assert_eq!(
+            info_v130.html_url,
+            format!("{origin}/Oct1AtJoe/FocusWindow/releases/tag/v1.3.0")
+        );
+        assert_eq!(
+            info_v130.download_url,
+            format!("{origin}/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe")
+        );
+        assert_eq!(info_v130.asset_size, 0);
+        assert_eq!(info_v130.sha256.as_deref(), Some(win_hash.as_str()));
+
+        let dir = temp_dir("redirect_fallback");
+        let cancel = AtomicBool::new(false);
+        let staged = download_and_verify(&info_v130, &dir, &cancel, |_, _| {}).unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), payload);
+
+        // 4) expanded_assets 不含 FocusWindow.exe sha256 但含下载链接 -> 仍可用（sha256: None, size: 0），且不串用另一资产 sha256
+        let info_v140 = match check_release_via_redirect(
+            &format!("{origin}/latest-v140"),
+            &api_base,
+            &expanded_base,
+            &origin,
+            "1.2.0",
+        )
+        .unwrap()
+        {
+            CheckOutcome::UpdateAvailable { info, .. } => info,
+            other => panic!("expected UpdateAvailable, got {other:?}"),
+        };
+        assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(expanded_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(info_v140.tag, "v1.4.0");
+        assert_eq!(info_v140.asset_size, 0);
+        assert_eq!(info_v140.sha256, None);
+        assert_eq!(
+            info_v140.download_url,
+            format!("{origin}/Oct1AtJoe/FocusWindow/releases/download/v1.4.0/FocusWindow.exe")
+        );
+
+        let staged_v140 = download_and_verify(&info_v140, &dir, &cancel, |_, _| {}).unwrap();
+        assert_eq!(fs::read(&staged_v140).unwrap(), payload);
 
         let _ = server.join();
         let _ = fs::remove_dir_all(&dir);

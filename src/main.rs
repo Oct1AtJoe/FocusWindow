@@ -394,7 +394,7 @@ impl App {
         updater::spawn_check(
             self.host,
             self.update_tx.clone(),
-            updater::DEFAULT_RELEASE_API.to_owned(),
+            updater::DEFAULT_RELEASE_PAGE.to_owned(),
             self.update_etag.clone(),
             manual,
         );
