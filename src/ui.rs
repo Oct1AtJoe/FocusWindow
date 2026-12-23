@@ -2750,6 +2750,7 @@ impl Drop for HoverCard {
 // 独立无焦点底部提示条（即使右侧嵌入了微信/QQ 也能浮在上方可见，绝不夺焦点）。
 struct ToastData {
     dark: bool,
+    shown: bool,
     text: String,
     canvas: Canvas,
 }
@@ -2776,6 +2777,13 @@ unsafe extern "system" fn toast_proc(w: HWND, m: u32, wp: usize, lp: isize) -> i
     match m {
         WM_ERASEBKGND => return 1,
         WM_NCHITTEST => return HTTRANSPARENT as isize,
+        WM_WINDOWPOSCHANGING => {
+            if !st.shown {
+                let pos = &mut *(lp as *mut WINDOWPOS);
+                pos.flags = (pos.flags & !SWP_SHOWWINDOW) | SWP_HIDEWINDOW;
+            }
+            return 0;
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
@@ -2823,6 +2831,7 @@ impl ToastWindow {
             RegisterClassW(&wc);
             let data = Box::into_raw(Box::new(ToastData {
                 dark,
+                shown: true,
                 text: text.to_owned(),
                 canvas,
             }));
@@ -2854,6 +2863,7 @@ impl ToastWindow {
         }
         let st = &mut *ptr;
         st.dark = dark;
+        st.shown = true;
         st.text = text.to_owned();
         apply_rounded_window(self.hwnd, dark, palette(dark));
         let dpi = GetDpiForWindow(host).max(96) as i32;
@@ -2876,9 +2886,28 @@ impl ToastWindow {
         );
         InvalidateRect(self.hwnd, null(), 0);
     }
+    pub unsafe fn is_visible(&self) -> bool {
+        !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 && IsWindowVisible(self.hwnd) != 0
+    }
     pub unsafe fn hide(&mut self) {
-        if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 && IsWindowVisible(self.hwnd) != 0 {
+        if self.hwnd.is_null() {
+            return;
+        }
+        if IsWindow(self.hwnd) == 0 {
+            self.hwnd = null_mut();
+            return;
+        }
+        let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut ToastData;
+        if !ptr.is_null() {
+            (*ptr).shown = false;
+        }
+        if IsWindowVisible(self.hwnd) != 0 {
             ShowWindow(self.hwnd, SW_HIDE);
+        } else {
+            // 宿主最小化等场景会由内核给 owned popup 置位 WFHIDDENPOPUP 且清 WS_VISIBLE；
+            // 此时 ShowWindow(SW_HIDE) 会早退不清除该标志，直接销毁句柄避免还原宿主后永久复活。
+            DestroyWindow(self.hwnd);
+            self.hwnd = null_mut();
         }
     }
 }

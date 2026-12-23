@@ -7,7 +7,172 @@ use windows_sys::Win32::Storage::Xps::{PrintWindow, PW_CLIENTONLY};
 pub const READY: u32 = WM_APP + 2;
 pub const QQ_READY: u32 = WM_APP + 8;
 pub const RESULT_READY: u32 = WM_APP + 14;
+pub const PAUSE_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
+// 供 notify.rs 只读快查，由 PRINT_GATE 同步维护。
 pub static PAUSED: AtomicBool = AtomicBool::new(false);
+
+struct GateState {
+    paused: bool,
+    guard_depth: usize,
+    in_flight: usize,
+}
+
+impl GateState {
+    fn is_paused(&self) -> bool {
+        self.paused || self.guard_depth > 0
+    }
+}
+
+pub(crate) struct PrintGate {
+    state: Mutex<GateState>,
+    idle: Condvar,
+    flag: Option<&'static AtomicBool>,
+}
+
+pub(crate) struct PrintWindowGuard<'a>(&'a PrintGate);
+
+impl Drop for PrintWindowGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight = st.in_flight.saturating_sub(1);
+        if st.in_flight == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+pub(crate) struct PauseGuard<'a> {
+    gate: &'a PrintGate,
+    drained: bool,
+}
+
+impl PauseGuard<'_> {
+    pub(crate) fn is_drained(&self) -> bool {
+        self.drained
+    }
+}
+
+thread_local! {
+    // 按 PrintGate 地址记录本线程重入深度，同线程嵌套 pause_guard 不重复等待超时。
+    static THREAD_PAUSE_DEPTHS: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn enter_thread_pause(gate_key: usize) -> bool {
+    THREAD_PAUSE_DEPTHS.with(|depths| {
+        let mut list = depths.borrow_mut();
+        if let Some((_, count)) = list.iter_mut().find(|(k, _)| *k == gate_key) {
+            *count += 1;
+            false
+        } else {
+            list.push((gate_key, 1));
+            true
+        }
+    })
+}
+
+fn leave_thread_pause(gate_key: usize) {
+    THREAD_PAUSE_DEPTHS.with(|depths| {
+        let mut list = depths.borrow_mut();
+        if let Some(pos) = list.iter().position(|(k, _)| *k == gate_key) {
+            if list[pos].1 <= 1 {
+                list.swap_remove(pos);
+            } else {
+                list[pos].1 -= 1;
+            }
+        }
+    });
+}
+
+impl Drop for PauseGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.guard_depth = st.guard_depth.saturating_sub(1);
+        if let Some(flag) = self.gate.flag {
+            flag.store(st.is_paused(), Ordering::Release);
+        }
+        drop(st);
+        leave_thread_pause(self.gate as *const PrintGate as usize);
+    }
+}
+
+impl PrintGate {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GateState {
+                paused: false,
+                guard_depth: 0,
+                in_flight: 0,
+            }),
+            idle: Condvar::new(),
+            flag: None,
+        }
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.paused = paused;
+        if let Some(flag) = self.flag {
+            flag.store(st.is_paused(), Ordering::Release);
+        }
+    }
+
+    fn try_enter(&self) -> Option<PrintWindowGuard<'_>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.is_paused() {
+            return None;
+        }
+        st.in_flight += 1;
+        // 绝不持锁跨进程调用 PrintWindow，计数登记后立即放锁。
+        drop(st);
+        Some(PrintWindowGuard(self))
+    }
+
+    fn pause_guard(&self, timeout: Duration) -> PauseGuard<'_> {
+        let mut st = self.gate_lock();
+        st.guard_depth += 1;
+        if let Some(flag) = self.flag {
+            flag.store(true, Ordering::Release);
+        }
+        let is_outer = enter_thread_pause(self as *const Self as usize);
+        let drained = if st.in_flight == 0 || !is_outer {
+            st.in_flight == 0
+        } else {
+            match self.idle.wait_timeout_while(st, timeout, |s| s.in_flight > 0) {
+                Ok((guard, _)) => guard.in_flight == 0,
+                Err(poisoned) => poisoned.into_inner().0.in_flight == 0,
+            }
+        };
+        PauseGuard { gate: self, drained }
+    }
+
+    fn gate_lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+static PRINT_GATE: PrintGate = PrintGate {
+    state: Mutex::new(GateState {
+        paused: false,
+        guard_depth: 0,
+        in_flight: 0,
+    }),
+    idle: Condvar::new(),
+    flag: Some(&PAUSED),
+};
+
+pub(crate) fn set_paused(paused: bool) {
+    PRINT_GATE.set_paused(paused);
+}
+
+pub(crate) fn try_enter_print_window() -> Option<PrintWindowGuard<'static>> {
+    PRINT_GATE.try_enter()
+}
+
+pub(crate) fn pause_guard(timeout: Duration) -> PauseGuard<'static> {
+    PRINT_GATE.pause_guard(timeout)
+}
 
 pub struct SampleResult {
     pub kind: Kind,
@@ -402,9 +567,13 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
         let old = SelectObject(dc, bmp);
         let len = (tr * tb) as usize;
         std::slice::from_raw_parts_mut(ptr.cast::<u32>(), len).fill(0);
-        let out =
-            if IntersectClipRect(dc, tl, tt, tr, tb) > 1 && PrintWindow(target, dc, flags) != 0 {
-                GdiFlush();
+        let out = if IntersectClipRect(dc, tl, tt, tr, tb) > 1 {
+            let printed = if let Some(_pw) = try_enter_print_window() {
+                PrintWindow(target, dc, flags) != 0 && GdiFlush() != 0
+            } else {
+                false
+            };
+            if printed {
                 let mut pixels = Vec::with_capacity(((tr - tl) * (tb - tt)) as usize);
                 for y in tt..tb {
                     let row = ptr.cast::<u32>().add((y * tr + tl) as usize);
@@ -413,7 +582,10 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
                 detect(&pixels, (tr - tl) as usize, dpi as usize, templates)
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
         SelectObject(dc, old);
         DeleteObject(bmp);
         out
@@ -575,8 +747,16 @@ pub(crate) unsafe fn find_wechat_badge_row(
         let sw = (tr - tl) as usize;
         let sh = (tb - tt) as usize;
         let mut out = None;
-        if IntersectClipRect(dc, tl, tt, tr, tb) > 1 && PrintWindow(target, dc, flags) != 0 {
-            GdiFlush();
+        let printed = if IntersectClipRect(dc, tl, tt, tr, tb) > 1 {
+            if let Some(_pw) = try_enter_print_window() {
+                PrintWindow(target, dc, flags) != 0 && GdiFlush() != 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if printed {
             let mut pixels = Vec::with_capacity(sw * sh);
             for y in tt..tb {
                 let row = ptr.cast::<u32>().add((y * tr + tl) as usize);
@@ -878,4 +1058,87 @@ fn queue_coalesces_by_hwnd_and_pane() {
     let second = q.pop().unwrap();
     assert_eq!((second.hwnd, second.pane, second.generation), (2, 20, 10));
     assert!(q.pop().is_none());
+}
+
+#[test]
+fn print_gate_drains_in_flight_and_times_out_safely() {
+    let gate = PrintGate::new();
+    let g1 = gate.try_enter().expect("g1 enter");
+    let g2 = gate.try_enter().expect("g2 enter");
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(35));
+            drop(g1);
+        });
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(75));
+            drop(g2);
+        });
+        let start = std::time::Instant::now();
+        let pause = gate.pause_guard(Duration::from_millis(400));
+        assert!(pause.drained);
+        assert!(start.elapsed() >= Duration::from_millis(60));
+        assert!(gate.try_enter().is_none());
+        drop(pause);
+    });
+
+    // 嵌套持久暂停（WM_ENTERSIZEMOVE / client_drag）时，pause_guard 退出不得提前恢复。
+    gate.set_paused(true);
+    let nested = gate.pause_guard(Duration::from_millis(50));
+    assert!(nested.drained);
+    drop(nested);
+    assert!(gate.try_enter().is_none());
+    gate.set_paused(false);
+
+    // 模拟卡住的 in_flight：有限超时返回且不死锁。
+    let stuck = gate.try_enter().expect("stuck enter");
+    let timeout_pause = gate.pause_guard(Duration::from_millis(40));
+    assert!(!timeout_pause.is_drained());
+    assert!(gate.try_enter().is_none());
+    drop(timeout_pause);
+    drop(stuck);
+    assert!(gate.try_enter().is_some());
+}
+
+#[test]
+fn nested_pause_guards_wait_once_and_report_drained() {
+    let gate = PrintGate::new();
+    let stuck = gate.try_enter().expect("in_flight enter");
+    let start = std::time::Instant::now();
+    let outer = gate.pause_guard(PAUSE_WAIT_TIMEOUT);
+    let inner1 = gate.pause_guard(PAUSE_WAIT_TIMEOUT);
+    let inner2 = gate.pause_guard(PAUSE_WAIT_TIMEOUT);
+    let elapsed = start.elapsed();
+    assert!(!outer.is_drained());
+    assert!(!inner1.is_drained());
+    assert!(!inner2.is_drained());
+    assert!(
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(600),
+        "nested pause_guards should wait only once (~300ms), got {elapsed:?}"
+    );
+    assert!(gate.try_enter().is_none());
+    drop(inner2);
+    assert!(gate.try_enter().is_none());
+    drop(inner1);
+    assert!(gate.try_enter().is_none());
+    drop(outer);
+
+    // 跨线程并发调用仍独立等待，不跳过阻塞保护。
+    let other_elapsed = std::thread::scope(|s| {
+        s.spawn(|| {
+            let t = std::time::Instant::now();
+            let other = gate.pause_guard(Duration::from_millis(120));
+            assert!(!other.is_drained());
+            t.elapsed()
+        })
+        .join()
+        .unwrap()
+    });
+    assert!(other_elapsed >= Duration::from_millis(90));
+
+    drop(stuck);
+    let t = std::time::Instant::now();
+    let ready = gate.pause_guard(PAUSE_WAIT_TIMEOUT);
+    assert!(ready.is_drained());
+    assert!(t.elapsed() < Duration::from_millis(100));
 }

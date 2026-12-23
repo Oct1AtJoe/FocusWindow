@@ -7,14 +7,100 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
-
-mod wechat_size;
+use std::sync::{Arc, Mutex};
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static FOCUS_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 static PANE_DARK: AtomicBool = AtomicBool::new(false);
+static PANE_MODAL_OPEN: AtomicBool = AtomicBool::new(false);
+static PANE_CLIENT_DRAG: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy)]
+struct SynthClick {
+    pane: usize,
+    x: i32,
+    y: i32,
+    cancel_gen: u64,
+    expire_ms: u64,
+}
+
+static SYNTH_CLICK: Mutex<Option<SynthClick>> = Mutex::new(None);
+const SYNTH_CLICK_TTL_MS: u64 = 80;
+
+unsafe fn primary_mouse_down() -> bool {
+    let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+        VK_RBUTTON
+    } else {
+        VK_LBUTTON
+    };
+    GetAsyncKeyState(button as i32) < 0
+}
+
+fn record_synth_click_at(pane: usize, x: i32, y: i32, cancel_gen: u64, now_ms: u64) {
+    if let Ok(mut slot) = SYNTH_CLICK.lock() {
+        *slot = Some(SynthClick {
+            pane,
+            x,
+            y,
+            cancel_gen,
+            expire_ms: now_ms.saturating_add(SYNTH_CLICK_TTL_MS),
+        });
+    }
+}
+
+fn clear_synth_click(pane: usize, x: i32, y: i32, cancel_gen: u64) {
+    if let Ok(mut slot) = SYNTH_CLICK.lock() {
+        if slot.is_some_and(|s| s.pane == pane && s.x == x && s.y == y && s.cancel_gen == cancel_gen)
+        {
+            *slot = None;
+        }
+    }
+}
+
+fn take_matching_synth_click_at(
+    pane: usize,
+    x: i32,
+    y: i32,
+    now_ms: u64,
+    cur_cancel_gen: u64,
+    physical_primary_down: bool,
+) -> bool {
+    let Ok(mut slot) = SYNTH_CLICK.lock() else {
+        return false;
+    };
+    let Some(s) = *slot else {
+        return false;
+    };
+    if now_ms > s.expire_ms || s.cancel_gen != cur_cancel_gen {
+        *slot = None;
+        return false;
+    }
+    if physical_primary_down {
+        return false;
+    }
+    if s.pane == pane && (x - s.x).abs() <= 2 && (y - s.y).abs() <= 2 {
+        *slot = None;
+        return true;
+    }
+    false
+}
+
+pub fn set_pane_modal_open(open: bool) {
+    PANE_MODAL_OPEN.store(open, Ordering::Relaxed);
+}
+
+pub fn set_pane_client_drag(dragging: bool) {
+    PANE_CLIENT_DRAG.store(dragging, Ordering::Relaxed);
+}
+
+fn should_focus_on_pane_click(
+    modal_open: bool,
+    client_drag: bool,
+    cur_equals_child: bool,
+    cur_is_descendant: bool,
+) -> bool {
+    !modal_open && !client_drag && !cur_equals_child && !cur_is_descendant
+}
 
 pub fn cancel_focus_unread() -> u64 {
     FOCUS_CANCEL_GEN.fetch_add(1, Ordering::SeqCst) + 1
@@ -78,6 +164,22 @@ unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
         WM_PARENTNOTIFY => {
             let ev = (wp & 0xffff) as u32;
             if matches!(ev, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+                if ev == WM_LBUTTONDOWN {
+                    let px = (lp & 0xffff) as i16 as i32;
+                    let py = ((lp >> 16) & 0xffff) as i16 as i32;
+                    let cur_gen = FOCUS_CANCEL_GEN.load(Ordering::SeqCst);
+                    if take_matching_synth_click_at(
+                        w as usize,
+                        px,
+                        py,
+                        GetTickCount64(),
+                        cur_gen,
+                        primary_mouse_down(),
+                    ) {
+                        // 忽略 post_client_click 自己冒泡的 WM_PARENTNOTIFY，避免自杀取消 FocusUnread。
+                        return DefWindowProcW(w, m, wp, lp);
+                    }
+                }
                 let parent = GetParent(w);
                 if !parent.is_null() {
                     if IsWindowVisible(w) != 0
@@ -92,13 +194,15 @@ unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                             && IsHungAppWindow(child) == 0
                         {
                             let cur = GetFocus();
-                            let is_qq = GetWindowLongPtrW(w, GWLP_USERDATA) == PANE_KIND_QQ;
-                            let need_focus = if is_qq {
-                                cur != child
-                            } else {
-                                cur != child && (cur.is_null() || IsChild(child, cur) == 0)
-                            };
-                            if need_focus {
+                            let modal_open = PANE_MODAL_OPEN.load(Ordering::Relaxed);
+                            let client_drag = PANE_CLIENT_DRAG.load(Ordering::Relaxed);
+                            let cur_is_descendant = !cur.is_null() && IsChild(child, cur) != 0;
+                            if should_focus_on_pane_click(
+                                modal_open,
+                                client_drag,
+                                cur == child,
+                                cur_is_descendant,
+                            ) {
                                 SetFocus(child);
                             }
                         }
@@ -153,6 +257,13 @@ pub enum Kind {
     Qq,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceSync {
+    Unchanged,
+    Restored,
+    Deferred,
+}
+
 impl Kind {
     pub fn label(self) -> &'static str {
         match self {
@@ -204,6 +315,9 @@ pub struct Client {
 pub struct Embedded {
     pub pane: HWND,
     pub surface: HWND,
+    pub parked: bool,
+    pub last_badge_sample: Option<Instant>,
+    gpu_child_missing_since: Option<(Instant, u8)>,
     pub attached_at: u64,
     orig_parent: HWND,
     was_visible: bool,
@@ -211,7 +325,27 @@ pub struct Embedded {
     style: u32,
     exstyle: u32,
     last_screen_pos: Cell<Option<(i32, i32)>>,
-    last_size_hint: Cell<Option<(HWND, isize)>>,
+}
+
+const GPU_MISSING_DEBOUNCE_COUNT: u8 = 3;
+const GPU_MISSING_DEBOUNCE_MS: u64 = 1500;
+
+fn should_unpark_on_missing_gpu_child(
+    missing_state: &mut Option<(Instant, u8)>,
+    now: Instant,
+) -> bool {
+    let (since, count) = match missing_state {
+        Some((since, count)) => {
+            *count = count.saturating_add(1);
+            (*since, *count)
+        }
+        None => {
+            *missing_state = Some((now, 1));
+            (now, 1)
+        }
+    };
+    count >= GPU_MISSING_DEBOUNCE_COUNT
+        || now.saturating_duration_since(since) >= Duration::from_millis(GPU_MISSING_DEBOUNCE_MS)
 }
 
 fn parse_title(kind: Kind, s: &str) -> Option<u32> {
@@ -696,6 +830,9 @@ impl Client {
         let mut saved = Embedded {
             pane,
             surface: null_mut(),
+            parked: false,
+            last_badge_sample: None,
+            gpu_child_missing_since: None,
             attached_at: 0,
             orig_parent,
             was_visible,
@@ -703,7 +840,6 @@ impl Client {
             style,
             exstyle,
             last_screen_pos: Cell::new(None),
-            last_size_hint: Cell::new(None),
         };
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as _,
@@ -846,19 +982,49 @@ impl Client {
     }
     pub unsafe fn detach(&mut self, taskbar: &mut notify::TaskbarBadge) -> bool {
         let Some(e) = &self.embedded else { return true };
+        let pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
+        if !pause.is_drained() {
+            return false;
+        }
         if self.valid() {
+            if IsHungAppWindow(self.hwnd) == 0 {
+                PostMessageW(self.hwnd, WM_CANCELMODE, 0, 0);
+            }
+            ShowWindow(e.pane, SW_HIDE);
             SetParent(self.hwnd, null_mut());
-            // 有外部窗口仍在容器内时，绝不能销毁容器。
+            // 有外部窗口仍在容器内时，绝不能销毁容器或离屏 surface（避免误杀 owned 弹窗）。
             if GetParent(self.hwnd) == e.pane {
+                if !e.parked {
+                    ShowWindow(e.pane, SW_SHOWNA);
+                }
                 return false;
             }
             e.restore(self.hwnd);
+            if IsWindowVisible(self.hwnd) != 0
+                && IsIconic(self.hwnd) == 0
+                && IsHungAppWindow(self.hwnd) == 0
+            {
+                if let Some(cr) = client_screen_rect(self.hwnd) {
+                    PostMessageW(
+                        self.hwnd,
+                        WM_MOVE,
+                        0,
+                        pack_screen_point(cr.left, cr.top),
+                    );
+                }
+                RedrawWindow(
+                    self.hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
+            }
             if self.kind == Kind::Qq && IsWindowVisible(self.hwnd) != 0 {
                 taskbar.set_tab(self.hwnd, true);
             }
         }
         DestroyWindow(e.pane);
-        if !e.surface.is_null() {
+        if !e.surface.is_null() && IsWindow(e.surface) != 0 {
             DestroyWindow(e.surface);
         }
         self.generation = next_generation();
@@ -871,7 +1037,7 @@ impl Client {
         true
     }
     pub fn parked(&self) -> bool {
-        self.embedded.as_ref().is_some_and(|e| !e.surface.is_null())
+        self.embedded.as_ref().is_some_and(|e| e.parked)
     }
     // 硬件渲染子窗或最小化的子窗可能不响应 WM_PRINT。给它们独立的合成表面，
     // 只移动本进程的容器，客户端的直接父窗口不变。返回是否需要重新布局。
@@ -881,48 +1047,75 @@ impl Client {
         live: bool,
         selected: bool,
         area: RECT,
-    ) -> bool {
+    ) -> SurfaceSync {
         let Some(e) = &mut self.embedded else {
-            return false;
+            return SurfaceSync::Unchanged;
         };
         // 新接入的 QQ 先在当前账号后方按实际尺寸显示一次，初始化 D3D 子窗。
         // 等下一次采样再移入独立表面，不激活 QQ，也不改变选中的账号。
         if self.kind == Kind::Qq
             && live
             && !selected
-            && e.surface.is_null()
+            && !e.parked
             && GetWindowLongW(e.pane, GWL_STYLE) as u32 & WS_VISIBLE == 0
         {
-            return false;
+            return SurfaceSync::Unchanged;
         }
         let has_child = |class| !FindWindowExW(self.hwnd, null_mut(), class, null()).is_null();
-        let park = !(live && selected)
-            && match self.kind {
-                Kind::Qq => has_child(w!("Intermediate D3D Window")),
+        let park = if live && selected {
+            e.gpu_child_missing_since = None;
+            false
+        } else {
+            match self.kind {
+                Kind::Qq => {
+                    if has_child(w!("Intermediate D3D Window")) {
+                        e.gpu_child_missing_since = None;
+                        true
+                    } else if e.parked {
+                        if !should_unpark_on_missing_gpu_child(
+                            &mut e.gpu_child_missing_since,
+                            Instant::now(),
+                        ) {
+                            return SurfaceSync::Unchanged;
+                        }
+                        false
+                    } else {
+                        false
+                    }
+                }
                 Kind::WeChat => {
                     has_child(w!("MMUIRenderSubWindowHW"))
                         || (!live && has_child(w!("MMUIRenderSubWindow")))
                 }
-            };
+            }
+        };
         if !park {
-            if e.surface.is_null() {
-                return false;
+            if !e.parked {
+                return SurfaceSync::Unchanged;
+            }
+            let pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
+            if !pause.is_drained() {
+                return SurfaceSync::Deferred;
             }
             // 屏幕外容器的原点是 (0,0)，先隐藏再换父窗口，避免短暂盖住侧栏。
             ShowWindow(e.pane, SW_HIDE);
             SetParent(e.pane, host);
             if GetParent(e.pane) != host {
                 ShowWindow(e.pane, SW_SHOWNA);
-                return false;
+                return SurfaceSync::Unchanged;
             }
-            DestroyWindow(e.surface);
-            e.surface = null_mut();
+            // 持久化复用 per-client e.surface，仅隐藏而不销毁，仅在 detach 时销毁。
+            if !e.surface.is_null() && IsWindow(e.surface) != 0 {
+                ShowWindow(e.surface, SW_HIDE);
+            }
+            e.parked = false;
+            e.gpu_child_missing_since = None;
             e.last_screen_pos.set(None);
-            return true;
+            return SurfaceSync::Restored;
         }
         let mut r = RECT::default();
         if GetClientRect(self.hwnd, &mut r) == 0 || r.right < 100 || r.bottom < 100 {
-            return false;
+            return SurfaceSync::Unchanged;
         }
         let (width, height) = if self.kind == Kind::Qq {
             // 直接最小化时宿主客户区为零，保留已排好的大小。隐藏自启则取正常布局。
@@ -939,48 +1132,71 @@ impl Client {
             (r.right, r.bottom)
         };
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN) - width - 64;
-        if !e.surface.is_null() {
+        let dpi = GetWindowDpiAwarenessContext(e.pane);
+        let valid_reuse = !e.surface.is_null()
+            && IsWindow(e.surface) != 0
+            && AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(e.surface), dpi) != 0;
+        if valid_reuse && e.parked {
             // 显示器增减或位置变化后保持在虚拟桌面之外。
             let mut pos = RECT::default();
             if GetWindowRect(e.surface, &mut pos) != 0 && pos.left != x {
                 SetWindowPos(e.surface, HWND_BOTTOM, x, 0, width, height, SWP_NOACTIVATE);
             }
-            return false;
+            return SurfaceSync::Unchanged;
         }
-        // 后台宿主也必须与 QQ 的 PMv1 容器同模式，否则 SetParent 会失败。
-        let dpi = GetWindowDpiAwarenessContext(e.pane);
-        let previous = SetThreadDpiAwarenessContext(dpi);
-        if previous.is_null() {
-            return false;
+        let pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
+        if !pause.is_drained() {
+            return SurfaceSync::Deferred;
         }
-        let surface = CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            w!("STATIC"),
-            null(),
-            WS_POPUP | WS_CLIPCHILDREN,
-            x,
-            0,
-            width,
-            height,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
-        SetThreadDpiAwarenessContext(previous);
-        if surface.is_null() {
-            return false;
+        if !e.surface.is_null() && !valid_reuse {
+            if IsWindow(e.surface) != 0 {
+                DestroyWindow(e.surface);
+            }
+            e.surface = null_mut();
         }
-        if AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(surface), dpi) == 0 {
-            DestroyWindow(surface);
-            return false;
-        }
+        let created_new = e.surface.is_null();
+        let surface = if created_new {
+            // 后台宿主也必须与 QQ 的 PMv1 容器同模式，否则 SetParent 会失败。
+            let previous = SetThreadDpiAwarenessContext(dpi);
+            if previous.is_null() {
+                return SurfaceSync::Unchanged;
+            }
+            let created = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                null(),
+                WS_POPUP | WS_CLIPCHILDREN,
+                x,
+                0,
+                width,
+                height,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            SetThreadDpiAwarenessContext(previous);
+            if created.is_null() {
+                return SurfaceSync::Unchanged;
+            }
+            if AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(created), dpi) == 0 {
+                DestroyWindow(created);
+                return SurfaceSync::Unchanged;
+            }
+            created
+        } else {
+            e.surface
+        };
         SetParent(e.pane, surface);
         if GetParent(e.pane) != surface {
-            DestroyWindow(surface);
-            return false;
+            if created_new {
+                DestroyWindow(surface);
+            }
+            return SurfaceSync::Unchanged;
         }
         e.surface = surface;
+        e.parked = true;
+        e.gpu_child_missing_since = None;
         e.last_screen_pos.set(None);
         SetWindowPos(
             e.pane,
@@ -1009,7 +1225,7 @@ impl Client {
                 RDW_INVALIDATE | RDW_ALLCHILDREN,
             );
         }
-        false
+        SurfaceSync::Unchanged
     }
     // QQ NT 的左、右、下三边各有 4 DIP 的客户区内边框，不在 Win32 非客户区中。
     unsafe fn frame_padding(&self) -> i32 {
@@ -1048,8 +1264,32 @@ impl Client {
         e.last_screen_pos.set(Some(pos));
         PostMessageW(self.hwnd, WM_MOVE, 0, pack_screen_point(pos.0, pos.1));
     }
-    pub unsafe fn fit_child(&self) {
+    // 异步缩放晚于 FIT_TIMER 重试预算时，sample() 兜底补发一次真实客户区屏幕坐标 WM_MOVE。
+    pub unsafe fn sync_pending_screen_pos(&self) {
         let Some(e) = &self.embedded else { return };
+        if self.parked()
+            || e.last_screen_pos.get().is_some()
+            || !self.valid()
+            || IsHungAppWindow(self.hwnd) != 0
+        {
+            return;
+        }
+        let mut pane_r = RECT::default();
+        if GetWindowRect(e.pane, &mut pane_r) != 0
+            && pane_r.right > pane_r.left
+            && pane_r.bottom > pane_r.top
+            && self
+                .content_rect()
+                .is_some_and(|cr| EqualRect(&cr, &pane_r) != 0)
+        {
+            self.sync_screen_pos();
+        }
+    }
+    // 返回 true 表示已对齐并完成同步（或无需重试）；false 表示刚投递异步缩放，需 FIT_TIMER 继续确认。
+    pub unsafe fn fit_child(&self) -> bool {
+        let Some(e) = &self.embedded else {
+            return true;
+        };
         let mut pane_r = RECT::default();
         if (self.parked() && self.kind != Kind::Qq)
             || !self.valid()
@@ -1058,7 +1298,7 @@ impl Client {
             || pane_r.bottom <= pane_r.top
             || IsHungAppWindow(self.hwnd) != 0
         {
-            return;
+            return true;
         }
         if IsIconic(self.hwnd) != 0 || IsZoomed(self.hwnd) != 0 {
             ShowWindowAsync(self.hwnd, SW_RESTORE);
@@ -1071,13 +1311,14 @@ impl Client {
             .is_some_and(|cr| EqualRect(&cr, &pane_r) != 0)
         {
             self.sync_screen_pos();
-            return;
+            return true;
         }
         let (width, height) = (pane_r.right - pane_r.left, pane_r.bottom - pane_r.top);
         let ins = nc_insets(self.hwnd);
         let pad = self.frame_padding();
         e.last_screen_pos.set(None);
         // 永远使用纯异步 SWP_ASYNCWINDOWPOS 且不传 SWP_FRAMECHANGED，彻底杜绝跨进程 SetParent 缩放死锁。
+        // 异步调用后不立即读取过期坐标，交由有限次 FIT_TIMER / sample() 兜底 / EqualRect 成立路径补发真实 WM_MOVE。
         SetWindowPos(
             self.hwnd,
             null_mut(),
@@ -1087,7 +1328,7 @@ impl Client {
             height + ins.top + ins.bottom + pad,
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
         );
-        self.sync_screen_pos();
+        false
     }
     // 判断已嵌入子窗口是否相对父容器发生了纯平移（宽高不变），用于识别拖动客户端标题栏。
     pub unsafe fn move_offset(&self) -> Option<(i32, i32)> {
@@ -1132,12 +1373,7 @@ impl Client {
             return Some(ControlAction::Close);
         }
         // 用户按住鼠标左键拖动微信边缘时不抢尺寸，松手后再自动贴合容器。
-        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
-            VK_RBUTTON
-        } else {
-            VK_LBUTTON
-        };
-        if GetAsyncKeyState(button as i32) < 0 {
+        if primary_mouse_down() {
             return None;
         }
         let mut pane_r = RECT::default();
@@ -1210,7 +1446,7 @@ impl Client {
         }
         let cur = GetFocus();
         if self.kind == Kind::Qq {
-            if cur == self.hwnd {
+            if cur == self.hwnd || (!cur.is_null() && IsChild(self.hwnd, cur) != 0) {
                 return true;
             }
             SetFocus(self.hwnd);
@@ -1732,13 +1968,20 @@ unsafe fn capture_avatar_from_rect(
         let (dc, bmp, old, bits) = make_dib(right, bottom)?;
         let len = right as usize * bottom as usize * 4;
         std::ptr::write_bytes(bits, 0, len);
-        let result = if IntersectClipRect(dc, left, top, right, bottom) > 1
-            && PrintWindow(target, dc, flags) != 0 && GdiFlush() != 0 && valid()
-        {
-            extract_avatar(
-                std::slice::from_raw_parts(bits, len), right as usize, bottom as usize,
-                left as usize, top as usize, (right - left) as usize, (bottom - top) as usize, kind,
-            )
+        let result = if IntersectClipRect(dc, left, top, right, bottom) > 1 {
+            let printed = if let Some(_pw) = badge::try_enter_print_window() {
+                PrintWindow(target, dc, flags) != 0 && GdiFlush() != 0
+            } else {
+                false
+            };
+            if printed && valid() {
+                extract_avatar(
+                    std::slice::from_raw_parts(bits, len), right as usize, bottom as usize,
+                    left as usize, top as usize, (right - left) as usize, (bottom - top) as usize, kind,
+                )
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1855,19 +2098,76 @@ unsafe fn find_by_str_prop(
         .and_then(|c| el.FindFirst(TreeScope_Descendants, &c).ok())
 }
 
+#[derive(Clone, Copy)]
+struct ClickScope {
+    host: HWND,
+    pane: HWND,
+    hwnd: HWND,
+    pid: u32,
+}
+
+fn allow_post_click_release(
+    cancel_active: bool,
+    window_alive: bool,
+    window_visible: bool,
+    parent_unchanged: bool,
+    still_active_embedded: bool,
+) -> bool {
+    cancel_active && window_alive && window_visible && parent_unchanged && still_active_embedded
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PostClickAction {
+    cancel_mode: bool,
+    button_up: bool,
+    ok: bool,
+}
+
+fn decide_post_click_cleanup(
+    cancel_active: bool,
+    window_alive: bool,
+    window_visible: bool,
+    parent_unchanged: bool,
+    still_active_embedded: bool,
+) -> PostClickAction {
+    if !window_alive {
+        return PostClickAction {
+            cancel_mode: false,
+            button_up: false,
+            ok: false,
+        };
+    }
+    let ok = allow_post_click_release(
+        cancel_active,
+        window_alive,
+        window_visible,
+        parent_unchanged,
+        still_active_embedded,
+    );
+    PostClickAction {
+        cancel_mode: !parent_unchanged || !still_active_embedded || !window_visible,
+        button_up: true,
+        ok,
+    }
+}
+
 // 向目标窗口异步投递客户区坐标点击（不移动用户物理鼠标指针），解决微信 4.x Qt UIA Invoke/Select 为空实现的问题。
 unsafe fn post_client_click(
     target: HWND,
     br: windows::Win32::Foundation::RECT,
     cancel_gen: u64,
+    scope: ClickScope,
 ) -> bool {
     if !focus_gen_active(cancel_gen)
         || br.right <= br.left
         || br.bottom <= br.top
         || IsWindow(target) == 0
+        || IsWindowVisible(target) == 0
+        || !is_active_embedded(scope.host, scope.pane, scope.hwnd, scope.pid)
     {
         return false;
     }
+    let expected_parent = GetParent(target);
     let mut pt = POINT {
         x: (br.left + br.right) / 2,
         y: (br.top + br.bottom) / 2,
@@ -1885,19 +2185,62 @@ unsafe fn post_client_click(
         return false;
     }
     let lp = (((pt.y as u16) as usize) << 16 | (pt.x as u16) as usize) as isize;
+    let mut pane_pt = POINT {
+        x: (br.left + br.right) / 2,
+        y: (br.top + br.bottom) / 2,
+    };
+    let recorded = if ScreenToClient(scope.pane, &mut pane_pt) != 0 {
+        record_synth_click_at(
+            scope.pane as usize,
+            pane_pt.x,
+            pane_pt.y,
+            cancel_gen,
+            GetTickCount64(),
+        );
+        Some((scope.pane as usize, pane_pt.x, pane_pt.y))
+    } else {
+        None
+    };
     PostMessageW(target, WM_MOUSEMOVE, 0, lp);
-    PostMessageW(target, WM_LBUTTONDOWN, 1, lp); // MK_LBUTTON
-    std::thread::sleep(Duration::from_millis(25));
-    PostMessageW(target, WM_LBUTTONUP, 0, lp);
-    true
+    if PostMessageW(target, WM_LBUTTONDOWN, 1, lp) == 0 {
+        if let Some((pane, x, y)) = recorded {
+            clear_synth_click(pane, x, y, cancel_gen);
+        }
+        return false;
+    }
+    let slept_ok = sleep_until_cancel(25, cancel_gen);
+    let cancel_active = slept_ok && focus_gen_active(cancel_gen);
+    let window_alive = IsWindow(target) != 0;
+    let window_visible = window_alive && IsWindowVisible(target) != 0;
+    let parent_unchanged = window_alive && GetParent(target) == expected_parent;
+    let still_active_embedded =
+        window_alive && is_active_embedded(scope.host, scope.pane, scope.hwnd, scope.pid);
+    let action = decide_post_click_cleanup(
+        cancel_active,
+        window_alive,
+        window_visible,
+        parent_unchanged,
+        still_active_embedded,
+    );
+    if action.cancel_mode {
+        PostMessageW(target, WM_CANCELMODE, 0, 0);
+    }
+    if action.button_up {
+        PostMessageW(target, WM_LBUTTONUP, 0, lp);
+    }
+    if let Some((pane, x, y)) = recorded {
+        clear_synth_click(pane, x, y, cancel_gen);
+    }
+    action.ok
 }
 
 unsafe fn activate_uia_element(
-    hwnd: HWND,
+    scope: ClickScope,
     kind: Kind,
     el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
     cancel_gen: u64,
 ) -> bool {
+    let hwnd = scope.hwnd;
     use windows::Win32::UI::Accessibility::{
         IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
         IUIAutomationSelectionItemPattern, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
@@ -1947,7 +2290,7 @@ unsafe fn activate_uia_element(
                     }
                 }
                 if let Ok(br) = el.CurrentBoundingRectangle() {
-                    if post_client_click(hwnd, br, cancel_gen) {
+                    if post_client_click(hwnd, br, cancel_gen, scope) {
                         return true;
                     }
                 }
@@ -1983,7 +2326,7 @@ unsafe fn activate_uia_element(
         } else {
             hwnd
         };
-        if post_client_click(click_target, br, cancel_gen) {
+        if post_client_click(click_target, br, cancel_gen, scope) {
             return true;
         }
     }
@@ -2061,9 +2404,10 @@ unsafe fn wechat_table_has_session_cells(
 unsafe fn ensure_wechat_session_list(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
     root: &windows::Win32::UI::Accessibility::IUIAutomationElement,
-    hwnd: HWND,
+    scope: ClickScope,
     cancel_gen: u64,
 ) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+    let hwnd = scope.hwnd;
     use windows::Win32::System::Variant::VariantClear;
     use windows::Win32::UI::Accessibility::{
         TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId,
@@ -2126,8 +2470,8 @@ unsafe fn ensure_wechat_session_list(
         if !focus_gen_active(cancel_gen) {
             return None;
         }
-        if !post_client_click(hwnd, br, cancel_gen) {
-            activate_uia_element(hwnd, Kind::WeChat, btn, cancel_gen);
+        if !post_client_click(hwnd, br, cancel_gen, scope) {
+            activate_uia_element(scope, Kind::WeChat, btn, cancel_gen);
         }
         // 热态切页约 80ms，从离屏恢复略慢；按 40ms 步进轮询至多 320ms 等待 session_list 就绪。
         for _ in 0..8 {
@@ -2189,19 +2533,20 @@ unsafe fn uia_is_selected(el: &windows::Win32::UI::Accessibility::IUIAutomationE
 
 unsafe fn focus_wechat_unread(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
-    hwnd: HWND,
+    scope: ClickScope,
     after_current: bool,
     last_pos: Option<usize>,
     templates: &mut Option<badge::Templates>,
     cancel_gen: u64,
 ) -> Option<usize> {
+    let hwnd = scope.hwnd;
     if !focus_gen_active(cancel_gen) {
         return None;
     }
     let Ok(root) = uia.ElementFromHandle(windows::Win32::Foundation::HWND(hwnd)) else {
         return None;
     };
-    let Some(list) = ensure_wechat_session_list(uia, &root, hwnd, cancel_gen) else {
+    let Some(list) = ensure_wechat_session_list(uia, &root, scope, cancel_gen) else {
         return None;
     };
     let Ok(list_rect) = list.CurrentBoundingRectangle() else {
@@ -2254,7 +2599,7 @@ unsafe fn focus_wechat_unread(
         match wechat_cell_status(&name) {
             WeChatCellStatus::Muted => continue,
             WeChatCellStatus::NormalUnread => {
-                return activate_uia_element(hwnd, Kind::WeChat, &el, cancel_gen).then_some(pos);
+                return activate_uia_element(scope, Kind::WeChat, &el, cancel_gen).then_some(pos);
             }
             WeChatCellStatus::NormalRead => {
                 let mut tl = POINT {
@@ -2281,19 +2626,20 @@ unsafe fn focus_wechat_unread(
     if !focus_gen_active(cancel_gen) {
         return None;
     }
-    activate_uia_element(hwnd, Kind::WeChat, &fallback_els[idx], cancel_gen)
+    activate_uia_element(scope, Kind::WeChat, &fallback_els[idx], cancel_gen)
         .then_some(fallback_pos[idx])
 }
 
 unsafe fn find_qq_session_list(
     walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
     scope: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    cancel_gen: u64,
 ) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
     let mut q = VecDeque::new();
     q.push_back(scope.clone());
     let mut visited = 0usize;
     while let Some(cur) = q.pop_front() {
-        if visited >= 2000 {
+        if !focus_gen_active(cancel_gen) || visited >= 2000 {
             break;
         }
         visited += 1;
@@ -2312,6 +2658,9 @@ unsafe fn find_qq_session_list(
         }
         let mut child = walker.GetFirstChildElement(&cur).ok();
         while let Some(ch) = child {
+            if !focus_gen_active(cancel_gen) {
+                return None;
+            }
             q.push_back(ch.clone());
             child = walker.GetNextSiblingElement(&ch).ok();
         }
@@ -2320,7 +2669,7 @@ unsafe fn find_qq_session_list(
 }
 
 unsafe fn switch_qq_to_messages_tab(
-    hwnd: HWND,
+    click_scope: ClickScope,
     walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
     scope: &windows::Win32::UI::Accessibility::IUIAutomationElement,
     cancel_gen: u64,
@@ -2358,11 +2707,14 @@ unsafe fn switch_qq_to_messages_tab(
                         return true;
                     }
                 }
-                return activate_uia_element(hwnd, Kind::Qq, &cur, cancel_gen);
+                return activate_uia_element(click_scope, Kind::Qq, &cur, cancel_gen);
             }
         }
         let mut child = walker.GetFirstChildElement(&cur).ok();
         while let Some(ch) = child {
+            if !focus_gen_active(cancel_gen) {
+                return false;
+            }
             q.push_back(ch.clone());
             child = walker.GetNextSiblingElement(&ch).ok();
         }
@@ -2373,12 +2725,16 @@ unsafe fn switch_qq_to_messages_tab(
 unsafe fn qq_contact_item_unread(
     raw: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
     item: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    cancel_gen: u64,
 ) -> bool {
     let mut q = VecDeque::new();
     q.push_back(item.clone());
     let (mut visited, mut has_red, mut has_grey, mut has_label, mut has_no_disturb) =
         (0usize, false, false, false, false);
     while let Some(cur) = q.pop_front() {
+        if !focus_gen_active(cancel_gen) {
+            return false;
+        }
         if visited >= 80 {
             break;
         }
@@ -2401,6 +2757,9 @@ unsafe fn qq_contact_item_unread(
         }
         let mut child = raw.GetFirstChildElement(&cur).ok();
         while let Some(ch) = child {
+            if !focus_gen_active(cancel_gen) {
+                return false;
+            }
             q.push_back(ch.clone());
             child = raw.GetNextSiblingElement(&ch).ok();
         }
@@ -2410,11 +2769,12 @@ unsafe fn qq_contact_item_unread(
 
 unsafe fn focus_qq_unread(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
-    hwnd: HWND,
+    click_scope: ClickScope,
     after_current: bool,
     last_pos: Option<usize>,
     cancel_gen: u64,
 ) -> Option<usize> {
+    let hwnd = click_scope.hwnd;
     use windows::Win32::UI::Accessibility::UIA_AutomationIdPropertyId;
     if !focus_gen_active(cancel_gen) {
         return None;
@@ -2430,16 +2790,16 @@ unsafe fn focus_qq_unread(
     let Ok(raw) = uia.RawViewWalker() else {
         return None;
     };
-    let list = match find_qq_session_list(&walker, &scope) {
+    let list = match find_qq_session_list(&walker, &scope, cancel_gen) {
         Some(el) => el,
         None => {
-            if !switch_qq_to_messages_tab(hwnd, &walker, &scope, cancel_gen) {
+            if !switch_qq_to_messages_tab(click_scope, &walker, &scope, cancel_gen) {
                 return None;
             }
             if !sleep_until_cancel(120, cancel_gen) {
                 return None;
             }
-            let Some(el) = find_qq_session_list(&walker, &scope) else {
+            let Some(el) = find_qq_session_list(&walker, &scope, cancel_gen) else {
                 return None;
             };
             el
@@ -2497,11 +2857,11 @@ unsafe fn focus_qq_unread(
         if !focus_gen_active(cancel_gen) {
             return None;
         }
-        if qq_contact_item_unread(&raw, &item) {
+        if qq_contact_item_unread(&raw, &item, cancel_gen) {
             if class_has_token(&cls, "recent-contact-item--selected") {
                 return (!after_current).then_some(pos);
             }
-            if activate_uia_element(hwnd, Kind::Qq, &item, cancel_gen) {
+            if activate_uia_element(click_scope, Kind::Qq, &item, cancel_gen) {
                 if !sleep_until_cancel(60, cancel_gen) {
                     return Some(pos);
                 }
@@ -2517,7 +2877,12 @@ unsafe fn focus_qq_unread(
                             w!("Chrome_RenderWidgetHostHWND"),
                             null(),
                         );
-                        post_client_click(if sub.is_null() { hwnd } else { sub }, br, cancel_gen);
+                        post_client_click(
+                            if sub.is_null() { hwnd } else { sub },
+                            br,
+                            cancel_gen,
+                            click_scope,
+                        );
                     }
                 }
                 return Some(pos);
@@ -2552,11 +2917,17 @@ unsafe fn focus_unread_with_retry(
         if !is_active_embedded(host, pane, hwnd, pid) {
             return Some(None); // 用户已切走或弹出，直接放弃不再回退
         }
+        let scope = ClickScope {
+            host,
+            pane,
+            hwnd,
+            pid,
+        };
         let found = match kind {
             Kind::WeChat => {
-                focus_wechat_unread(uia, hwnd, after_current, last_pos, templates, cancel_gen)
+                focus_wechat_unread(uia, scope, after_current, last_pos, templates, cancel_gen)
             }
-            Kind::Qq => focus_qq_unread(uia, hwnd, after_current, last_pos, cancel_gen),
+            Kind::Qq => focus_qq_unread(uia, scope, after_current, last_pos, cancel_gen),
         };
         if let Some(pos) = found {
             return Some(Some(pos));
@@ -2914,5 +3285,207 @@ fn nonblocking_window_count_reads_titles_accurately() {
             assert_eq!(window_count(kind, w), expected, "title={title}");
         }
         DestroyWindow(w);
+    }
+}
+
+#[cfg(test)]
+static CLICK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn pane_focus_gpu_debounce_and_post_click_release_guards() {
+    let _serial = CLICK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 焦点已在子窗、等于 child、模态打开或拖动期间均不抢焦；正常点击首次获焦仍放行。
+    assert!(should_focus_on_pane_click(false, false, false, false));
+    assert!(!should_focus_on_pane_click(false, false, true, false));
+    assert!(!should_focus_on_pane_click(false, false, false, true));
+    assert!(!should_focus_on_pane_click(true, false, false, false));
+    assert!(!should_focus_on_pane_click(false, true, false, false));
+
+    // GPU 子窗短暂消失防抖：连续 3 次或 >=1.5s 才允许解除 park。
+    let t0 = Instant::now();
+    let mut state = None;
+    assert!(!should_unpark_on_missing_gpu_child(&mut state, t0));
+    assert!(!should_unpark_on_missing_gpu_child(
+        &mut state,
+        t0 + Duration::from_millis(450)
+    ));
+    assert!(should_unpark_on_missing_gpu_child(
+        &mut state,
+        t0 + Duration::from_millis(900)
+    ));
+    let mut state2 = None;
+    assert!(!should_unpark_on_missing_gpu_child(&mut state2, t0));
+    assert!(should_unpark_on_missing_gpu_child(
+        &mut state2,
+        t0 + Duration::from_millis(GPU_MISSING_DEBOUNCE_MS)
+    ));
+
+    // post_client_click 投递 WM_LBUTTONUP 前五项复查及 DOWN 后配对释放决策。
+    assert!(allow_post_click_release(true, true, true, true, true));
+    assert!(!allow_post_click_release(false, true, true, true, true));
+    assert!(!allow_post_click_release(true, false, true, true, true));
+    assert!(!allow_post_click_release(true, true, false, true, true));
+    assert!(!allow_post_click_release(true, true, true, false, true));
+    assert!(!allow_post_click_release(true, true, true, true, false));
+    assert_eq!(
+        decide_post_click_cleanup(true, true, true, true, true),
+        PostClickAction {
+            cancel_mode: false,
+            button_up: true,
+            ok: true,
+        }
+    );
+    assert_eq!(
+        decide_post_click_cleanup(false, true, true, true, true),
+        PostClickAction {
+            cancel_mode: false,
+            button_up: true,
+            ok: false,
+        }
+    );
+    for (visible, parent_ok, embedded_ok) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        assert_eq!(
+            decide_post_click_cleanup(true, true, visible, parent_ok, embedded_ok),
+            PostClickAction {
+                cancel_mode: true,
+                button_up: true,
+                ok: false,
+            }
+        );
+    }
+    assert_eq!(
+        decide_post_click_cleanup(false, false, false, false, false),
+        PostClickAction {
+            cancel_mode: false,
+            button_up: false,
+            ok: false,
+        }
+    );
+
+    // 自发合成点击严格受 cancel_gen、80ms TTL、物理主键未按下与返回清理约束，不误吞真实用户点击。
+    record_synth_click_at(100, 50, 80, 7, 1000);
+    assert!(!take_matching_synth_click_at(200, 50, 80, 1010, 7, false));
+    assert!(!take_matching_synth_click_at(100, 60, 80, 1010, 7, false));
+    assert!(!take_matching_synth_click_at(100, 50, 80, 1010, 7, true));
+    assert!(take_matching_synth_click_at(100, 51, 79, 1050, 7, false));
+    assert!(!take_matching_synth_click_at(100, 51, 79, 1060, 7, false));
+    record_synth_click_at(100, 50, 80, 7, 1000);
+    assert!(!take_matching_synth_click_at(100, 50, 80, 1010, 8, false));
+    record_synth_click_at(100, 50, 80, 7, 1000);
+    assert!(!take_matching_synth_click_at(
+        100,
+        50,
+        80,
+        1000 + SYNTH_CLICK_TTL_MS + 1,
+        7,
+        false
+    ));
+    record_synth_click_at(100, 50, 80, 7, 1000);
+    clear_synth_click(100, 50, 80, 8);
+    assert!(take_matching_synth_click_at(100, 50, 80, 1010, 7, false));
+    record_synth_click_at(100, 50, 80, 7, 1000);
+    clear_synth_click(100, 50, 80, 7);
+    assert!(!take_matching_synth_click_at(100, 50, 80, 1010, 7, false));
+}
+
+#[test]
+fn post_client_click_pairs_button_up_on_normal_and_cancel_paths() {
+    let _serial = CLICK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let host = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+            0,
+            0,
+            240,
+            240,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        let pane = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+            0,
+            0,
+            200,
+            200,
+            host,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        let child = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            200,
+            200,
+            pane,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        let mut rect = RECT::default();
+        GetWindowRect(child, &mut rect);
+        let br = windows::Win32::Foundation::RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        };
+        let scope = ClickScope {
+            host,
+            pane,
+            hwnd: child,
+            pid: GetCurrentProcessId(),
+        };
+        let drain_msgs = |w: HWND| -> Vec<u32> {
+            let mut out = Vec::new();
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, w, 0, 0, PM_REMOVE) != 0 {
+                if matches!(
+                    msg.message,
+                    WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CANCELMODE
+                ) {
+                    out.push(msg.message);
+                }
+            }
+            out
+        };
+
+        // 1) 正常放行：MOVE -> DOWN -> UP，返回 true，且退出时清理 SYNTH_CLICK 槽位。
+        let g1 = cancel_focus_unread();
+        assert!(post_client_click(child, br, g1, scope));
+        assert_eq!(drain_msgs(child), vec![WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP]);
+        assert!(SYNTH_CLICK.lock().unwrap().is_none());
+
+        // 2) DOWN 后 cancel_gen 失效：仍配对补发 UP 且返回 false，并清理 SYNTH_CLICK 槽位。
+        let g2 = cancel_focus_unread();
+        let canceller = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(5));
+            cancel_focus_unread();
+        });
+        assert!(!post_client_click(child, br, g2, scope));
+        canceller.join().unwrap();
+        assert_eq!(drain_msgs(child), vec![WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP]);
+        assert!(SYNTH_CLICK.lock().unwrap().is_none());
+
+        // 3) 窗口销毁后：不发无效消息并返回 false。
+        DestroyWindow(host);
+        let g3 = cancel_focus_unread();
+        assert!(!post_client_click(child, br, g3, scope));
     }
 }
