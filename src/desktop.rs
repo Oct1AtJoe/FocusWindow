@@ -61,6 +61,7 @@ fn default_true() -> bool {
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub wechat_compat: bool,
     pub theme: usize,
     pub collapsed: bool,
     pub window: Option<[i32; 4]>,
@@ -76,6 +77,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            wechat_compat: false,
             theme: 0,
             collapsed: false,
             window: None,
@@ -98,6 +100,10 @@ fn file() -> io::Result<PathBuf> {
 }
 
 impl Settings {
+    pub fn low_interference(&self, kind: Kind) -> bool {
+        self.wechat_compat && kind == Kind::WeChat
+    }
+
     pub fn auto_attach_enabled(&self) -> bool {
         self.auto_attach_authorized != Some(false)
     }
@@ -667,6 +673,15 @@ fn legacy_settings_json_preserves_long_notes_and_falls_back_unknown_theme() {
     );
     let disabled: Settings = serde_json::from_str(r#"{"auto_check_update": false}"#).unwrap();
     assert!(!disabled.auto_check_update);
+}
+
+#[test]
+fn compatibility_is_opt_in_and_only_for_wechat() {
+    let old: Settings = serde_json::from_str("{}").unwrap();
+    assert!(!old.low_interference(Kind::WeChat));
+    let compat: Settings = serde_json::from_str(r#"{"wechat_compat":true}"#).unwrap();
+    assert!(compat.low_interference(Kind::WeChat));
+    assert!(!compat.low_interference(Kind::Qq));
 }
 
 #[test]
