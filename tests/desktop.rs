@@ -45,6 +45,7 @@ const MOCK_CHROMIUM_MODE: u32 = WM_APP + 14;
 const MOCK_IME_DIAG: u32 = WM_APP + 15;
 const MOCK_CANCEL_COUNT: u32 = WM_APP + 16;
 const MOCK_DELAY_POS: u32 = WM_APP + 17;
+const MOCK_MIN_SIZE: u32 = WM_APP + 18;
 
 unsafe extern "system" fn mock_list_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     if m == WM_COMMAND {
@@ -255,6 +256,25 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             }
             RemovePropW(w, w!("MOW_DELAY_UNTIL"));
             0
+        }
+        MOCK_MIN_SIZE => {
+            if wp != 0 {
+                SetPropW(w, w!("MOW_WATCH_SIZE"), 1 as HANDLE);
+                RemovePropW(w, w!("MOW_TINY_SIZE"));
+                0
+            } else {
+                GetPropW(w, w!("MOW_TINY_SIZE")) as isize
+            }
+        }
+        WM_SIZE => {
+            if !GetPropW(w, w!("MOW_WATCH_SIZE")).is_null() && wp as u32 != SIZE_MINIMIZED {
+                let cw = (lp & 0xffff) as u16 as i32;
+                let ch = ((lp >> 16) & 0xffff) as u16 as i32;
+                if cw <= 1 || ch <= 1 {
+                    SetPropW(w, w!("MOW_TINY_SIZE"), 1 as HANDLE);
+                }
+            }
+            DefWindowProcW(w, m, wp, lp)
         }
         WM_WINDOWPOSCHANGING => {
             let delay_ms = GetPropW(w, w!("MOW_DELAY_POS_MS")) as u64;
@@ -4942,5 +4962,249 @@ fn delayed_async_fit_retries_and_emits_real_wm_move() {
         drop(wx_proc);
         let _ = fs::remove_file(exe.with_extension("json"));
         println!("PASS: delayed async fit retries past single FIT_TIMER, emits real WM_MOVE, and stops");
+    });
+}
+
+#[test]
+fn batch_dock_skips_1x1_placeholder_fit() {
+    test_desktop("batch-dock-1x1", |exe, mock, label| unsafe {
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+
+        write_auto_attach_disabled(exe);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("host discovered two wechat windows", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+        let idx_of = |target: HWND| -> usize {
+            (0..2)
+                .find(|&i| send(host, QUERY_STATE, 7, i as isize) == target as usize)
+                .unwrap()
+        };
+        let idx1 = idx_of(wx1);
+        let idx2 = idx_of(wx2);
+
+        // 先接入并激活第 1 个微信。
+        send(host, WM_APP + 4, idx1, 0);
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("wx1 attached and active", || {
+            active_idx(host) == idx1 as isize && in_host(host, wx1)
+        });
+
+        // 给第 2 个微信挂 WM_SIZE 探针后触发批量接入，验证后台容器立刻脱离 1×1 占位且不误缩放到 <= 1px。
+        send(wx2, MOCK_MIN_SIZE, 1, 0);
+        send(host, WM_COMMAND, 109, 0);
+        assert_eq!(
+            GetAncestor(wx2, GA_ROOT),
+            host,
+            "batch dock must attach wx2"
+        );
+        let pane2 = GetParent(wx2);
+        let pr = rect(pane2);
+        assert!(
+            pr.right - pr.left > 100 && pr.bottom - pr.top > 100,
+            "newly docked background pane must immediately exceed 100x100, got {}x{}",
+            pr.right - pr.left,
+            pr.bottom - pr.top
+        );
+
+        thread::sleep(Duration::from_millis(650));
+        assert_eq!(
+            send(wx2, MOCK_MIN_SIZE, 0, 0),
+            0,
+            "wx2 must never receive <= 1px WM_SIZE within 650ms"
+        );
+        assert_eq!(
+            active_idx(host),
+            idx1 as isize,
+            "batch dock must keep wx1 active"
+        );
+        assert!(in_host(host, wx1), "wx1 must remain visible in host");
+
+        // 切到第 2 个微信应正常显示且尺寸完整。
+        send(host, WM_APP + 4, idx2, 0);
+        wait_for("switching to wx2 displays normally", || {
+            let mut cr = RECT::default();
+            GetClientRect(wx2, &mut cr);
+            active_idx(host) == idx2 as isize
+                && in_host(host, wx2)
+                && cr.right - cr.left > 100
+                && cr.bottom - cr.top > 100
+        });
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(wx1_proc);
+        drop(wx2_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: batch dock lays out background pane immediately without <= 1px WM_SIZE");
+    });
+}
+
+unsafe extern "system" fn mock_shell_tray_proc(
+    w: HWND,
+    m: u32,
+    wp: usize,
+    lp: isize,
+) -> isize {
+    match m {
+        WM_COPYDATA => 1,
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(w, m, wp, lp),
+    }
+}
+
+#[test]
+fn wm_close_hide_guards_transient_focus_bounce_and_allows_later_wake() {
+    test_desktop("wm-close-guard", |exe, mock, label| unsafe {
+        // 在隔离桌面托管一个最小 Shell_TrayWnd，使 Shell_NotifyIconW(NIM_ADD/NIM_MODIFY) 返回 TRUE，
+        // 从而让 WM_CLOSE 真实走入托盘隐藏分支（而非退出）。
+        let desk = GetThreadDesktop(GetCurrentThreadId()) as usize;
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let tray_thread = thread::spawn(move || {
+            assert_ne!(SetThreadDesktop(desk as HDESK), 0);
+            let inst = GetModuleHandleW(null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(mock_shell_tray_proc),
+                hInstance: inst,
+                lpszClassName: w!("Shell_TrayWnd"),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                w!("Shell_TrayWnd"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                inst,
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let _ = tx.send(hwnd as usize);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+        let tray_wnd = rx.recv().unwrap() as HWND;
+
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("host discovered and attached both wechat windows", || {
+            IsWindowVisible(host) != 0
+                && list_count(host) == 2
+                && GetAncestor(wx1, GA_ROOT) == host
+                && GetAncestor(wx2, GA_ROOT) == host
+        });
+        let idx_of = |target: HWND| -> usize {
+            (0..2)
+                .find(|&i| send(host, QUERY_STATE, 7, i as isize) == target as usize)
+                .unwrap()
+        };
+        let idx1 = idx_of(wx1);
+        let idx2 = idx_of(wx2);
+
+        // 选中第 2 个微信并确认处于前台可见状态。
+        send(host, WM_APP + 4, idx2, 0);
+        wait_for("wx2 active before WM_CLOSE", || {
+            active_idx(host) == idx2 as isize && in_host(host, wx2)
+        });
+
+        // 触发真实宿主 WM_CLOSE 藏至托盘。
+        let hide_at = Instant::now();
+        send(host, WM_CLOSE, 0, 0);
+        assert_eq!(
+            IsWindowVisible(host),
+            0,
+            "WM_CLOSE with live tray must hide host to tray"
+        );
+        assert_eq!(
+            WaitForSingleObject(app.0.hProcess, 0),
+            WAIT_TIMEOUT,
+            "WM_CLOSE with live tray must not exit process"
+        );
+
+        // 400ms 守卫期内模拟后台第 1 个微信焦点回弹（先让 wx1 线程内持有焦点以覆盖 GetGUIThreadInfo 校验）。
+        let wx1_tid = GetWindowThreadProcessId(wx1, null_mut());
+        let cur_tid = GetCurrentThreadId();
+        let attached = AttachThreadInput(cur_tid, wx1_tid, 1) != 0;
+        SetFocus(wx1);
+        if attached {
+            AttachThreadInput(cur_tid, wx1_tid, 0);
+        }
+        assert!(
+            hide_at.elapsed() < Duration::from_millis(350),
+            "bounce events must be sent inside the 400ms control_guard window"
+        );
+        send(
+            host,
+            WM_APP + 5,
+            EVENT_SYSTEM_FOREGROUND as usize,
+            wx1 as isize,
+        );
+        send(host, WM_APP + 5, EVENT_OBJECT_FOCUS as usize, wx1 as isize);
+        let edit1 = GetDlgItem(wx1, 42);
+        if !edit1.is_null() {
+            send(
+                host,
+                WM_APP + 5,
+                EVENT_OBJECT_FOCUS as usize,
+                edit1 as isize,
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            IsWindowVisible(host),
+            0,
+            "focus bounce within 400ms after WM_CLOSE must not wake host"
+        );
+        assert_eq!(
+            active_idx(host),
+            idx2 as isize,
+            "focus bounce within 400ms after WM_CLOSE must not switch active account"
+        );
+
+        // 超过 400ms 守卫窗口后，正常原生还原事件必须仍能唤醒宿主并切到第 1 个微信。
+        if let Some(rem) = Duration::from_millis(480).checked_sub(hide_at.elapsed()) {
+            thread::sleep(rem);
+        }
+        send(
+            host,
+            WM_APP + 5,
+            EVENT_SYSTEM_FOREGROUND as usize,
+            wx1 as isize,
+        );
+        wait_for("explicit wake after 400ms shows host and switches to wx1", || {
+            IsWindowVisible(host) != 0
+                && active_idx(host) == idx1 as isize
+                && in_host(host, wx1)
+        });
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        PostMessageW(tray_wnd, WM_CLOSE, 0, 0);
+        tray_thread.join().unwrap();
+        drop(wx1_proc);
+        drop(wx2_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: WM_CLOSE tray hide guards transient focus bounce within 400ms and allows wake after 400ms");
     });
 }

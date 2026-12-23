@@ -1849,6 +1849,9 @@ impl App {
             }
             self.tray_flash.refresh_ids();
             self.refresh_list();
+            if target != first {
+                self.layout();
+            }
             self.select(target, true);
             self.probe_accounts();
         } else if let Some(failed_i) = first_failed {
@@ -2097,7 +2100,10 @@ impl App {
             return;
         }
         if event == EVENT_OBJECT_FOCUS {
-            if c.parked() {
+            if c.parked()
+                || (self_triggered
+                    && (IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0))
+            {
                 return;
             }
             // 宿主可见且未最小化时，丢弃已隐藏旧账号的滞后焦点事件，防止切到失败/独立页或切号后被旧窗口抢回。
@@ -3453,6 +3459,7 @@ impl App {
                         SetFocus(w);
                     }
                     self.deactivate_all();
+                    self.control_guard = Some(Instant::now());
                     ShowWindow(w, SW_HIDE);
                 } else {
                     self.command(desktop::EXIT, 0);
