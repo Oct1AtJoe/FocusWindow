@@ -3258,7 +3258,7 @@ fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
             !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
         });
         frame(set_dlg, "stage4_settings_dark");
-        let exit_lp = (((px(475) as u16) as isize) << 16) | ((px(64) as u16) as isize);
+        let exit_lp = (((px(583) as u16) as isize) << 16) | ((px(64) as u16) as isize);
         PostMessageW(set_dlg, WM_LBUTTONUP, 0, exit_lp);
         let mut confirm_dlg = null_mut();
         wait_for("exit confirm dialog", || {
@@ -4133,5 +4133,101 @@ fn qq_ime_focus_activation_and_unpark_order() {
         fs::remove_file(qq).unwrap();
         let _ = fs::remove_file(exe.with_extension("json"));
         println!("PASS: QQ Chromium TSF top-level activation, focus restore on minimize/activate/modal/pane click, and visible-before-WM_MOVE unpark");
+    });
+}
+
+#[test]
+fn stage7_updater_reattach_cleanup_and_settings_toggle() {
+    test_desktop("stage7-updater", |exe, mock, label| unsafe {
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+
+        let mut start = FILETIME::default();
+        assert_ne!(
+            GetProcessTimes(
+                wx1_proc.0.hProcess,
+                &mut start,
+                &mut FILETIME::default(),
+                &mut FILETIME::default(),
+                &mut FILETIME::default(),
+            ),
+            0
+        );
+        let wx1_start = ((start.dwHighDateTime as u64) << 32) | start.dwLowDateTime as u64;
+        let wx1_pid = wx1_proc.0.dwProcessId;
+
+        // 1) 模拟旧版 FocusWindow 正在退出，同目录残留 FocusWindow.exe.old，验证新版等待旧进程并仅重接 wx1。
+        let config = exe.with_extension("json");
+        let _ = fs::remove_file(&config);
+        let old_exe = {
+            let mut n = exe.file_name().unwrap().to_os_string();
+            n.push(".old");
+            exe.with_file_name(n)
+        };
+        fs::write(&old_exe, b"stale-old-exe").unwrap();
+
+        let prev_app = spawn(exe, "", label);
+        let prev_host = find(&prev_app, w!("FocusWindow.Host"));
+        wait_for("prev host ready", || IsWindowVisible(prev_host) != 0);
+        let prev_pid = prev_app.0.dwProcessId;
+
+        // 触发旧实例退出，并立刻拉起携带 --updated-from 与 --reattach（仅包含 wx1）的新实例。
+        PostMessageW(prev_host, WM_COMMAND, 202, 0);
+        let args = format!(
+            "--updated-from {prev_pid} --reattach {}:{wx1_pid}:{wx1_start}",
+            wx1 as usize
+        );
+        let new_app = spawn(exe, &args, label);
+        assert_eq!(WaitForSingleObject(prev_app.0.hProcess, 5000), WAIT_OBJECT_0);
+        let host = find(&new_app, w!("FocusWindow.Host"));
+        wait_for("new host ready with both clients", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+        wait_for("old exe cleaned up", || !old_exe.exists());
+        wait_for("wx1 strictly reattached", || GetAncestor(wx1, GA_ROOT) == host);
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            GetParent(wx2).is_null(),
+            "unrelated wx2 must stay detached after --reattach"
+        );
+
+        // 2) 打开 432x622 DIP 设置弹窗，切换「自动检查更新」开关并验证配置持久化。
+        PostMessageW(host, WM_COMMAND, 104, 0);
+        let mut set_dlg = null_mut();
+        wait_for("stage7 settings dialog", || {
+            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
+        });
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let sr = rect(set_dlg);
+        assert_eq!(sr.right - sr.left, px(432));
+        assert_eq!(sr.bottom - sr.top, px(622));
+
+        let toggle_lp = (((px(371) as u16) as isize) << 16) | ((px(380) as u16) as isize);
+        send(set_dlg, WM_LBUTTONUP, 0, toggle_lp);
+        wait_for("auto_check_update saved false", || {
+            fs::read_to_string(&config)
+                .ok()
+                .is_some_and(|s| s.contains("\"auto_check_update\": false"))
+        });
+        send(set_dlg, WM_LBUTTONUP, 0, toggle_lp);
+        wait_for("auto_check_update saved true", || {
+            fs::read_to_string(&config)
+                .ok()
+                .is_some_and(|s| s.contains("\"auto_check_update\": true"))
+        });
+        send(set_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("stage7 settings closed", || IsWindow(set_dlg) == 0);
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(new_app.0.hProcess, 4000), WAIT_OBJECT_0);
+        assert!(GetParent(wx1).is_null());
+        drop(wx1_proc);
+        drop(wx2_proc);
+        let _ = fs::remove_file(config);
+        println!("PASS: stage7 --updated-from wait & .old cleanup, strict --reattach triplet, auto_check_update toggle");
     });
 }

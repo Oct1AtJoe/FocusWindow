@@ -29,6 +29,7 @@ mod desktop;
 mod dialogs;
 mod notify;
 mod ui;
+mod updater;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -49,6 +50,10 @@ const ANIM_TIMER: usize = 9;
 const CLIENT_DRAG_TIMER: usize = 10;
 const PARK_TIMER: usize = 11;
 const DBLCLK_MAX_TIMER: usize = 12;
+const UPDATE_DELAY_TIMER: usize = 13;
+const UPDATE_PERIOD_TIMER: usize = 14;
+const UPDATE_DELAY_MS: u32 = 30_000;
+const UPDATE_PERIOD_MS: u32 = 6 * 60 * 60 * 1000;
 static SHELL_MSG: AtomicU32 = AtomicU32::new(0);
 
 unsafe fn primary_mouse_down() -> bool {
@@ -75,6 +80,27 @@ enum PendingModal {
     ShortcutsDialog,
     RenameAccount(u64),
     AccountMenu(u64, Option<RECT>),
+}
+
+enum UpdateState {
+    Idle,
+    Checking {
+        manual: bool,
+        had_available: bool,
+    },
+    UpToDate,
+    Available(updater::ReleaseInfo),
+    Downloading {
+        info: updater::ReleaseInfo,
+        downloaded: u64,
+        total: u64,
+    },
+    Applying(updater::ReleaseInfo),
+    Error {
+        message: String,
+        release_url: String,
+        retry_info: Option<updater::ReleaseInfo>,
+    },
 }
 
 struct Render {
@@ -168,6 +194,15 @@ struct App {
     last_pane_click: Option<(HWND, POINT, u64)>,
     last_pane_input: Option<Instant>,
     resizing: bool,
+    pending_reattach: Vec<updater::ReattachTarget>,
+    update_tx: std::sync::mpsc::Sender<updater::WorkerEvent>,
+    update_rx: std::sync::mpsc::Receiver<updater::WorkerEvent>,
+    update_state: UpdateState,
+    update_etag: Option<String>,
+    last_available: Option<updater::ReleaseInfo>,
+    download_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pending_apply: Option<(updater::ReleaseInfo, std::path::PathBuf)>,
+    updating: bool,
 }
 
 thread_local! {
@@ -182,7 +217,12 @@ unsafe fn alert(w: HWND, s: &str) {
 }
 
 impl App {
-    unsafe fn new(host: HWND, canvas: ui::Canvas, settings: Settings) -> Self {
+    unsafe fn new(
+        host: HWND,
+        canvas: ui::Canvas,
+        settings: Settings,
+        startup_args: updater::StartupArgs,
+    ) -> Self {
         let dark = settings.dark();
         client::set_pane_theme(dark);
         let collapsed = settings.collapsed;
@@ -193,6 +233,7 @@ impl App {
         let taskbar_badge = notify::TaskbarBadge::new();
         let (sampler, badge_rx) = badge::worker(host);
         let (account_tx, account_rx) = client::account_worker(host);
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
         let tray_flash = notify::TrayFlash::start(host);
         let tray = desktop::tray(host, NIM_ADD, 0, false, pulse.icon());
         Self {
@@ -224,7 +265,7 @@ impl App {
             taskbar_badge,
             native_click: notify::NativeClick::default(),
             tray_flash,
-            startup: std::env::args().nth(1).as_deref() == Some("--startup"),
+            startup: startup_args.startup,
             shell: {
                 let s = RegisterWindowMessageW(w!("SHELLHOOK"));
                 SHELL_MSG.store(s, Ordering::Relaxed);
@@ -242,7 +283,365 @@ impl App {
             last_pane_click: None,
             last_pane_input: None,
             resizing: false,
+            pending_reattach: startup_args.reattach,
+            update_tx,
+            update_rx,
+            update_state: UpdateState::Idle,
+            update_etag: None,
+            last_available: None,
+            download_cancel: None,
+            pending_apply: None,
+            updating: false,
         }
+    }
+
+    fn has_available_update(&self) -> bool {
+        match &self.update_state {
+            UpdateState::Available(_)
+            | UpdateState::Downloading { .. }
+            | UpdateState::Applying(_) => true,
+            UpdateState::Checking { had_available, .. } => *had_available,
+            UpdateState::Error { retry_info, .. } => retry_info.is_some(),
+            UpdateState::Idle | UpdateState::UpToDate => false,
+        }
+    }
+
+    fn update_view(&self) -> updater::UpdateView {
+        match &self.update_state {
+            UpdateState::Idle => updater::UpdateView::Idle,
+            UpdateState::Checking { manual: true, .. } => updater::UpdateView::Checking,
+            UpdateState::Checking { manual: false, .. } => {
+                if let Some(info) = &self.last_available {
+                    updater::UpdateView::Available {
+                        version: info.version.clone(),
+                        html_url: info.html_url.clone(),
+                    }
+                } else {
+                    updater::UpdateView::Idle
+                }
+            }
+            UpdateState::UpToDate => updater::UpdateView::UpToDate,
+            UpdateState::Available(info) => updater::UpdateView::Available {
+                version: info.version.clone(),
+                html_url: info.html_url.clone(),
+            },
+            UpdateState::Downloading {
+                info,
+                downloaded,
+                total,
+            } => updater::UpdateView::Downloading {
+                version: info.version.clone(),
+                downloaded: *downloaded,
+                total: *total,
+            },
+            UpdateState::Applying(info) => updater::UpdateView::Applying {
+                version: info.version.clone(),
+            },
+            UpdateState::Error {
+                message,
+                release_url,
+                retry_info,
+            } => updater::UpdateView::Error {
+                message: message.clone(),
+                release_url: release_url.clone(),
+                can_retry_download: retry_info.is_some(),
+            },
+        }
+    }
+
+    unsafe fn settings_snap(&self, status: Option<String>) -> dialogs::SettingsSnap {
+        dialogs::SettingsSnap {
+            theme: self.settings.theme,
+            dark: self.dark,
+            collapsed: self.settings.collapsed,
+            autostart: desktop::autostart(),
+            auto_attach: self.settings.auto_attach_authorized == Some(true),
+            auto_check_update: self.settings.auto_check_update,
+            current_version: updater::CURRENT_VERSION.to_owned(),
+            update: self.update_view(),
+            status,
+        }
+    }
+
+    unsafe fn sync_update_timers(&self, initial: bool) {
+        if self.settings.auto_check_update {
+            if initial {
+                SetTimer(self.host, UPDATE_DELAY_TIMER, UPDATE_DELAY_MS, None);
+            }
+            SetTimer(self.host, UPDATE_PERIOD_TIMER, UPDATE_PERIOD_MS, None);
+        } else {
+            KillTimer(self.host, UPDATE_DELAY_TIMER);
+            KillTimer(self.host, UPDATE_PERIOD_TIMER);
+        }
+    }
+
+    unsafe fn start_update_check(&mut self, manual: bool) {
+        if self.updating
+            || matches!(
+                self.update_state,
+                UpdateState::Checking { .. }
+                    | UpdateState::Downloading { .. }
+                    | UpdateState::Applying(_)
+            )
+        {
+            return;
+        }
+        let had_available = self.last_available.is_some();
+        self.update_state = UpdateState::Checking {
+            manual,
+            had_available,
+        };
+        updater::spawn_check(
+            self.host,
+            self.update_tx.clone(),
+            updater::DEFAULT_RELEASE_API.to_owned(),
+            self.update_etag.clone(),
+            manual,
+        );
+        if manual {
+            self.redraw_host();
+        }
+    }
+
+    unsafe fn start_update_download(&mut self) {
+        if self.updating
+            || matches!(
+                self.update_state,
+                UpdateState::Downloading { .. } | UpdateState::Applying(_)
+            )
+        {
+            return;
+        }
+        let target = match &self.update_state {
+            UpdateState::Available(info) => Some(info.clone()),
+            UpdateState::Error {
+                retry_info: Some(info),
+                ..
+            } => Some(info.clone()),
+            _ => self.last_available.clone(),
+        };
+        let Some(info) = target else {
+            return;
+        };
+        let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        else {
+            self.update_state = UpdateState::Error {
+                message: "无法定位当前程序目录".into(),
+                release_url: info.html_url,
+                retry_info: None,
+            };
+            return;
+        };
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.download_cancel = Some(cancel.clone());
+        self.update_state = UpdateState::Downloading {
+            total: info.asset_size,
+            downloaded: 0,
+            info: info.clone(),
+        };
+        updater::spawn_download(self.host, self.update_tx.clone(), info, exe_dir, cancel);
+        self.redraw_host();
+    }
+
+    fn cancel_update_download(&mut self) {
+        if let Some(flag) = &self.download_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn current_release_url(&self) -> String {
+        match &self.update_state {
+            UpdateState::Available(info)
+            | UpdateState::Downloading { info, .. }
+            | UpdateState::Applying(info) => info.html_url.clone(),
+            UpdateState::Error { release_url, .. } => release_url.clone(),
+            _ => self
+                .last_available
+                .as_ref()
+                .map_or_else(|| updater::DEFAULT_RELEASE_PAGE.to_owned(), |i| i.html_url.clone()),
+        }
+    }
+
+    unsafe fn handle_update_events(&mut self) {
+        let mut changed = false;
+        while let Ok(ev) = self.update_rx.try_recv() {
+            changed = true;
+            match ev {
+                updater::WorkerEvent::CheckDone { manual, result } => match result {
+                    Ok(updater::CheckOutcome::UpdateAvailable { info, etag }) => {
+                        if etag.is_some() {
+                            self.update_etag = etag;
+                        }
+                        self.last_available = Some(info.clone());
+                        self.update_state = UpdateState::Available(info);
+                    }
+                    Ok(updater::CheckOutcome::UpToDate { etag, .. }) => {
+                        if etag.is_some() {
+                            self.update_etag = etag;
+                        }
+                        self.last_available = None;
+                        self.update_state = if manual {
+                            UpdateState::UpToDate
+                        } else {
+                            UpdateState::Idle
+                        };
+                    }
+                    Ok(updater::CheckOutcome::NotModified) => {
+                        self.update_state = if let Some(info) = self.last_available.clone() {
+                            UpdateState::Available(info)
+                        } else if manual {
+                            UpdateState::UpToDate
+                        } else {
+                            UpdateState::Idle
+                        };
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.update_state = UpdateState::Error {
+                                message: e.to_string(),
+                                release_url: updater::DEFAULT_RELEASE_PAGE.to_owned(),
+                                retry_info: None,
+                            };
+                        } else {
+                            // 定时静默检查失败时静默忽略，保留先前已知状态。
+                            self.update_state = if let Some(info) = self.last_available.clone() {
+                                UpdateState::Available(info)
+                            } else {
+                                UpdateState::Idle
+                            };
+                        }
+                    }
+                },
+                updater::WorkerEvent::DownloadProgress { downloaded, total } => {
+                    if let UpdateState::Downloading {
+                        downloaded: d,
+                        total: t,
+                        ..
+                    } = &mut self.update_state
+                    {
+                        *d = downloaded;
+                        if total > 0 {
+                            *t = total;
+                        }
+                    }
+                }
+                updater::WorkerEvent::DownloadDone { info, result } => {
+                    self.download_cancel = None;
+                    match result {
+                        Ok(staged_path) => {
+                            if !self.updating {
+                                self.update_state = UpdateState::Applying(info.clone());
+                                self.pending_apply = Some((info, staged_path));
+                            }
+                        }
+                        Err(updater::UpdateError::Cancelled) => {
+                            self.update_state = UpdateState::Available(info);
+                        }
+                        Err(e) => {
+                            let retry_info = (!matches!(e, updater::UpdateError::ReadOnlyDir(_)))
+                                .then_some(info.clone());
+                            self.update_state = UpdateState::Error {
+                                message: e.to_string(),
+                                release_url: info.html_url,
+                                retry_info,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.redraw_host();
+        let dlg = ACTIVE_DLG.get();
+        if !dlg.is_null() && IsWindow(dlg) != 0 {
+            PostMessageW(dlg, ui::DIALOG_REFRESH, 0, 0);
+        }
+        if self.pending_apply.is_some() && !self.modal_open {
+            self.apply_staged_update();
+        }
+    }
+
+    unsafe fn apply_staged_update(&mut self) {
+        if self.updating {
+            return;
+        }
+        let Some((info, staged_path)) = self.pending_apply.take() else {
+            return;
+        };
+        let Ok(current_exe) = std::env::current_exe() else {
+            self.update_state = UpdateState::Error {
+                message: "无法获取当前程序路径".into(),
+                release_url: info.html_url,
+                retry_info: None,
+            };
+            self.redraw_host();
+            return;
+        };
+        self.updating = true;
+        let reattach: Vec<updater::ReattachTarget> = self
+            .clients
+            .iter()
+            .filter(|c| c.embedded.is_some() && c.valid())
+            .map(|c| updater::ReattachTarget {
+                hwnd: c.hwnd as usize,
+                pid: c.pid,
+                start_time: c.start_time,
+            })
+            .collect();
+        self.save_window_rect();
+        self.settings.remember(&self.clients);
+        let _ = self.settings.save();
+        if !self.release() {
+            self.updating = false;
+            self.update_state = UpdateState::Error {
+                message: "有已嵌入窗口未能恢复，已取消原地更新。".into(),
+                release_url: info.html_url.clone(),
+                retry_info: Some(info),
+            };
+            self.redraw_host();
+            return;
+        }
+        let old_exe = match updater::replace_exe_files(&current_exe, &staged_path) {
+            Ok(old) => old,
+            Err(e) => {
+                self.updating = false;
+                self.update_state = UpdateState::Error {
+                    message: e.to_string(),
+                    release_url: info.html_url.clone(),
+                    retry_info: Some(info),
+                };
+                self.redraw_host();
+                self.show_toast(e.to_string());
+                return;
+            }
+        };
+        let old_pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
+        if let Err(e) = updater::launch_updated_exe(&current_exe, old_pid, &reattach) {
+            updater::rollback_exe_files(&current_exe, &staged_path, &old_exe);
+            self.updating = false;
+            self.update_state = UpdateState::Error {
+                message: e.to_string(),
+                release_url: info.html_url.clone(),
+                retry_info: Some(info),
+            };
+            self.redraw_host();
+            self.show_toast(e.to_string());
+            return;
+        }
+        let host = self.host;
+        KillTimer(host, UPDATE_DELAY_TIMER);
+        KillTimer(host, UPDATE_PERIOD_TIMER);
+        DeregisterShellHookWindow(host);
+        self.pulse.sync(host, false);
+        self.taskbar_badge.sync(host, 0);
+        if self.tray {
+            desktop::tray(host, NIM_DELETE, 0, false, self.pulse.icon());
+        }
+        DestroyWindow(host);
     }
 
     fn index_of(&self, id: u64) -> Option<usize> {
@@ -510,6 +909,7 @@ impl App {
             tile_scales: self.tile_scales.clone(),
             text_alpha: self.text_alpha,
             reduced_motion: ui::reduced_motion(),
+            update_available: self.has_available_update(),
         };
         let active_idx = self.active_index().map_or(-1, |i| i as isize);
         let focused_vis = self
@@ -997,6 +1397,7 @@ impl App {
             }
             keep
         });
+        let reattach = std::mem::take(&mut self.pending_reattach);
         let mut changed = self.clients.len() != n;
         for mut c in client::discover() {
             if self.clients.iter().any(|old| old.hwnd == c.hwnd) {
@@ -1005,7 +1406,11 @@ impl App {
             if let Some(name) = self.settings.note_for(&c) {
                 c.note = name;
             }
-            if self.startup && self.settings.auto_attach_authorized == Some(true) {
+            let exact_reattach = reattach
+                .iter()
+                .any(|t| t.matches(c.hwnd as usize, c.pid, c.start_time));
+            if exact_reattach || (self.startup && self.settings.auto_attach_authorized == Some(true))
+            {
                 let _ = c.attach(self.host);
             }
             self.clients.push(c);
@@ -2589,6 +2994,18 @@ impl App {
                 self.refit_embedded();
                 self.hide_qq_tabs();
             }
+            WM_TIMER if wp == UPDATE_DELAY_TIMER => {
+                KillTimer(w, UPDATE_DELAY_TIMER);
+                if self.settings.auto_check_update {
+                    self.start_update_check(false);
+                }
+            }
+            WM_TIMER if wp == UPDATE_PERIOD_TIMER => {
+                if self.settings.auto_check_update {
+                    self.start_update_check(false);
+                }
+            }
+            updater::UPDATE_EVENT => self.handle_update_events(),
             WM_TIMER if wp == notify::PULSE => {
                 self.pulse.tick();
                 let bits = self.pulse.state_bits() | ((self.total_unread() as isize) << 8);
@@ -2858,14 +3275,7 @@ unsafe fn run_pending_modal(host: HWND) {
         let theme = app.settings.theme;
         let unread_total = app.total_unread();
         let only_unread = app.only_unread;
-        let settings_snap = dialogs::SettingsSnap {
-            theme,
-            dark,
-            collapsed: app.settings.collapsed,
-            autostart: desktop::autostart(),
-            auto_attach: app.settings.auto_attach_authorized == Some(true),
-            status: None,
-        };
+        let settings_snap = app.settings_snap(None);
         let manage_init = (app.manage_rows(), app.manage_summary());
         let rename_init = match &modal {
             PendingModal::RenameAccount(cid) => app.index_of(*cid).map(|i| {
@@ -2926,109 +3336,165 @@ unsafe fn run_pending_modal(host: HWND) {
             desktop::menu(host, theme, dark, unread_total, None);
         }
         PendingModal::SettingsDialog => {
-            let next = dialogs::show_settings(host, settings_snap, &mut |dlg, act| {
-                let mut status_msg = None;
-                match act {
-                    dialogs::SettingsAction::SetTheme(id) => {
-                        APP.with(|cell| {
-                            if let Ok(mut s) = cell.try_borrow_mut() {
-                                if let Some(app) = s.as_mut() {
-                                    app.settings.theme = id;
-                                    app.theme();
-                                    app.save();
-                                }
-                            }
-                        });
-                    }
-                    dialogs::SettingsAction::ToggleSidebar => {
-                        APP.with(|cell| {
-                            if let Ok(mut s) = cell.try_borrow_mut() {
-                                if let Some(app) = s.as_mut() {
-                                    app.toggle_sidebar();
-                                }
-                            }
-                        });
-                    }
-                    dialogs::SettingsAction::ToggleAutostart => {
-                        let currently_on = desktop::autostart();
-                        let cur_dark = APP.with(|c| c.try_borrow().ok().and_then(|s| s.as_ref().map(|a| a.dark)).unwrap_or(dark));
-                        let ok = if !currently_on {
-                            dialogs::show_confirm(
-                                dlg,
-                                cur_dark,
-                                "启用开机自动启动？",
-                                "将在当前用户登录项添加 Focus Window。\n不会自动登录微信或 QQ 账号。",
-                                "启用",
-                                false,
-                            )
-                        } else {
-                            true
-                        };
-                        if ok {
-                            if let Err(e) = desktop::toggle_startup() {
-                                status_msg = Some(format!("启动项未更改：{e}"));
-                            }
-                        }
-                    }
-                    dialogs::SettingsAction::ToggleAutoAttach => {
-                        let (currently_on, cur_dark) = APP.with(|c| {
-                            c.try_borrow()
-                                .ok()
-                                .and_then(|s| {
-                                    s.as_ref().map(|a| {
-                                        (a.settings.auto_attach_authorized == Some(true), a.dark)
-                                    })
-                                })
-                                .unwrap_or((false, dark))
-                        });
-                        let next_val = if !currently_on {
-                            dialogs::show_confirm(
-                                dlg,
-                                cur_dark,
-                                "授权自启自动接入？",
-                                "启用后，开机自启时会自动接入新发现的微信/QQ 窗口。\n手动刷新或运行期间仍保持仅发现不强接。",
-                                "授权启用",
-                                false,
-                            )
-                        } else {
-                            false
-                        };
-                        if next_val != currently_on {
+            let next = dialogs::show_settings(
+                host,
+                settings_snap,
+                |dlg| ACTIVE_DLG.set(dlg),
+                &mut |dlg, act| {
+                    let mut status_msg = None;
+                    match act {
+                        dialogs::SettingsAction::Refresh => {}
+                        dialogs::SettingsAction::SetTheme(id) => {
                             APP.with(|cell| {
                                 if let Ok(mut s) = cell.try_borrow_mut() {
                                     if let Some(app) = s.as_mut() {
-                                        app.settings.auto_attach_authorized = Some(next_val);
+                                        app.settings.theme = id;
+                                        app.theme();
                                         app.save();
                                     }
                                 }
                             });
                         }
-                    }
-                    _ => {}
-                }
-                APP.with(|cell| {
-                    if let Ok(s) = cell.try_borrow() {
-                        if let Some(app) = s.as_ref() {
-                            return dialogs::SettingsSnap {
-                                theme: app.settings.theme,
-                                dark: app.dark,
-                                collapsed: app.settings.collapsed,
-                                autostart: desktop::autostart(),
-                                auto_attach: app.settings.auto_attach_authorized == Some(true),
-                                status: status_msg,
-                            };
+                        dialogs::SettingsAction::ToggleSidebar => {
+                            APP.with(|cell| {
+                                if let Ok(mut s) = cell.try_borrow_mut() {
+                                    if let Some(app) = s.as_mut() {
+                                        app.toggle_sidebar();
+                                    }
+                                }
+                            });
                         }
+                        dialogs::SettingsAction::ToggleAutostart => {
+                            let currently_on = desktop::autostart();
+                            let cur_dark = APP.with(|c| {
+                                c.try_borrow()
+                                    .ok()
+                                    .and_then(|s| s.as_ref().map(|a| a.dark))
+                                    .unwrap_or(dark)
+                            });
+                            let ok = if !currently_on {
+                                dialogs::show_confirm(
+                                    dlg,
+                                    cur_dark,
+                                    "启用开机自动启动？",
+                                    "将在当前用户登录项添加 Focus Window。\n不会自动登录微信或 QQ 账号。",
+                                    "启用",
+                                    false,
+                                )
+                            } else {
+                                true
+                            };
+                            if ok {
+                                if let Err(e) = desktop::toggle_startup() {
+                                    status_msg = Some(format!("启动项未更改：{e}"));
+                                }
+                            }
+                        }
+                        dialogs::SettingsAction::ToggleAutoAttach => {
+                            let (currently_on, cur_dark) = APP.with(|c| {
+                                c.try_borrow()
+                                    .ok()
+                                    .and_then(|s| {
+                                        s.as_ref().map(|a| {
+                                            (a.settings.auto_attach_authorized == Some(true), a.dark)
+                                        })
+                                    })
+                                    .unwrap_or((false, dark))
+                            });
+                            let next_val = if !currently_on {
+                                dialogs::show_confirm(
+                                    dlg,
+                                    cur_dark,
+                                    "授权自启自动接入？",
+                                    "启用后，开机自启时会自动接入新发现的微信/QQ 窗口。\n手动刷新或运行期间仍保持仅发现不强接。",
+                                    "授权启用",
+                                    false,
+                                )
+                            } else {
+                                false
+                            };
+                            if next_val != currently_on {
+                                APP.with(|cell| {
+                                    if let Ok(mut s) = cell.try_borrow_mut() {
+                                        if let Some(app) = s.as_mut() {
+                                            app.settings.auto_attach_authorized = Some(next_val);
+                                            app.save();
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        dialogs::SettingsAction::ToggleAutoCheckUpdate => {
+                            APP.with(|cell| {
+                                if let Ok(mut s) = cell.try_borrow_mut() {
+                                    if let Some(app) = s.as_mut() {
+                                        app.settings.auto_check_update =
+                                            !app.settings.auto_check_update;
+                                        app.sync_update_timers(false);
+                                        app.save();
+                                    }
+                                }
+                            });
+                        }
+                        dialogs::SettingsAction::CheckUpdate => {
+                            APP.with(|cell| {
+                                if let Ok(mut s) = cell.try_borrow_mut() {
+                                    if let Some(app) = s.as_mut() {
+                                        app.start_update_check(true);
+                                    }
+                                }
+                            });
+                        }
+                        dialogs::SettingsAction::StartUpdate => {
+                            APP.with(|cell| {
+                                if let Ok(mut s) = cell.try_borrow_mut() {
+                                    if let Some(app) = s.as_mut() {
+                                        app.start_update_download();
+                                    }
+                                }
+                            });
+                        }
+                        dialogs::SettingsAction::CancelUpdate => {
+                            APP.with(|cell| {
+                                if let Ok(mut s) = cell.try_borrow_mut() {
+                                    if let Some(app) = s.as_mut() {
+                                        app.cancel_update_download();
+                                    }
+                                }
+                            });
+                        }
+                        dialogs::SettingsAction::OpenReleasePage => {
+                            let url = APP.with(|cell| {
+                                cell.try_borrow()
+                                    .ok()
+                                    .and_then(|s| s.as_ref().map(|a| a.current_release_url()))
+                                    .unwrap_or_else(|| updater::DEFAULT_RELEASE_PAGE.to_owned())
+                            });
+                            updater::open_release_page(dlg, &url);
+                        }
+                        _ => {}
                     }
-                    dialogs::SettingsSnap {
-                        theme,
-                        dark,
-                        collapsed: false,
-                        autostart: desktop::autostart(),
-                        auto_attach: false,
-                        status: status_msg,
-                    }
-                })
-            });
+                    APP.with(|cell| {
+                        if let Ok(s) = cell.try_borrow() {
+                            if let Some(app) = s.as_ref() {
+                                return app.settings_snap(status_msg);
+                            }
+                        }
+                        dialogs::SettingsSnap {
+                            theme,
+                            dark,
+                            collapsed: false,
+                            autostart: desktop::autostart(),
+                            auto_attach: false,
+                            auto_check_update: true,
+                            current_version: updater::CURRENT_VERSION.to_owned(),
+                            update: updater::UpdateView::Idle,
+                            status: status_msg,
+                        }
+                    })
+                },
+            );
+            ACTIVE_DLG.set(null_mut());
             match next {
                 Some(dialogs::SettingsAction::OpenManage) => {
                     followup = Some(PendingModal::ManageDialog);
@@ -3037,7 +3503,12 @@ unsafe fn run_pending_modal(host: HWND) {
                     followup = Some(PendingModal::ShortcutsDialog);
                 }
                 Some(dialogs::SettingsAction::RequestExit) => {
-                    let cur_dark = APP.with(|c| c.try_borrow().ok().and_then(|s| s.as_ref().map(|a| a.dark)).unwrap_or(dark));
+                    let cur_dark = APP.with(|c| {
+                        c.try_borrow()
+                            .ok()
+                            .and_then(|s| s.as_ref().map(|a| a.dark))
+                            .unwrap_or(dark)
+                    });
                     if dialogs::show_confirm(
                         host,
                         cur_dark,
@@ -3331,7 +3802,9 @@ unsafe fn run_pending_modal(host: HWND) {
         if let Ok(mut state) = cell.try_borrow_mut() {
             if let Some(app) = state.as_mut() {
                 app.modal_open = false;
-                if do_exit {
+                if app.pending_apply.is_some() {
+                    app.apply_staged_update();
+                } else if do_exit {
                     app.command(desktop::EXIT, 0);
                 } else if let Some(next_modal) = followup {
                     app.queue_modal(next_modal);
@@ -3591,7 +4064,8 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
             | client::ACCOUNT_READY
             | client::NEXT_UNREAD_MISS
             | client::PANE_CLICK
-            | client::PANE_INPUT => {
+            | client::PANE_INPUT
+            | updater::UPDATE_EVENT => {
                 PostMessageW(w, m, wp, lp);
                 Some(0)
             }
@@ -3728,6 +4202,14 @@ unsafe fn initial_bounds(settings: &Settings, dpi: i32) -> (i32, i32, i32, i32) 
 
 unsafe fn run() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let startup_args = updater::parse_startup_args(std::env::args());
+    if let Some(old_pid) = startup_args.updated_from {
+        if let Ok(exe) = std::env::current_exe() {
+            updater::wait_old_process_and_cleanup(old_pid, &exe);
+        }
+    } else if let Ok(exe) = std::env::current_exe() {
+        updater::cleanup_old_exe_with_retry(&exe, 1, Duration::ZERO);
+    }
     let existing = FindWindowW(CLASS, null());
     if !existing.is_null() {
         PostMessageW(existing, WM_COMMAND, desktop::OPEN, 0);
@@ -3790,10 +4272,11 @@ unsafe fn run() {
         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
     );
     let maximized = settings.maximized;
-    let mut app = App::new(host, canvas, settings);
+    let mut app = App::new(host, canvas, settings, startup_args);
     let hidden = app.startup && app.tray;
     app.scan();
     app.layout();
+    app.sync_update_timers(true);
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     let hooks = [
         EVENT_OBJECT_FOCUS,

@@ -1169,6 +1169,7 @@ pub struct HostView {
     pub tile_scales: HashMap<u64, f32>,
     pub text_alpha: f32,
     pub reduced_motion: bool,
+    pub update_available: bool,
 }
 
 // 字体索引常量
@@ -2113,6 +2114,16 @@ impl Canvas {
             }
             if !v.collapsed {
                 self.text_a(label, [btn[0] + 49.0, btn[1], btn[2] - 58.0, btn[3]], F_MENU, if active_on { p.indicator } else { p.ink }, ta);
+            }
+            if hit == Hit::Settings && v.update_available {
+                let (dx, dy) = if v.collapsed {
+                    (btn[0] + btn[2] - 9.0, btn[1] + 9.0)
+                } else {
+                    (btn[0] + btn[2] - 12.0, btn[1] + 10.0)
+                };
+                let ring = if hovered { p.rail_hover } else { p.rail };
+                self.dot(dx, dy, 4.8, ring);
+                self.dot(dx, dy, 3.4, p.badge);
             }
             if v.keyboard_focus && v.focus == hit {
                 self.stroke([btn[0] + 1.5, btn[1] + 1.5, btn[2] - 3.0, btn[3] - 3.0], 18.5, 2.0, p.focus);

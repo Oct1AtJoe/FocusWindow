@@ -54,7 +54,11 @@ impl AccountProfile {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: usize,
@@ -65,6 +69,24 @@ pub struct Settings {
     pub notes: BTreeMap<String, String>,
     pub profiles: BTreeMap<String, AccountProfile>,
     pub auto_attach_authorized: Option<bool>,
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: 0,
+            collapsed: false,
+            window: None,
+            maximized: false,
+            order: Vec::new(),
+            notes: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            auto_attach_authorized: None,
+            auto_check_update: true,
+        }
+    }
 }
 
 fn is_account_key(key: &str) -> bool {
@@ -632,10 +654,14 @@ fn legacy_settings_json_preserves_long_notes_and_falls_back_unknown_theme() {
     }"#;
     let parsed: Settings = serde_json::from_str(raw).unwrap();
     assert!(parsed.collapsed);
+    assert!(parsed.auto_check_update);
+    assert!(Settings::default().auto_check_update);
     assert_eq!(parsed.window, Some([100, 80, 1260, 850]));
     assert!(!matches!(parsed.theme, LIGHT | DARK));
     assert_eq!(
         parsed.notes.get("wechat:account:Legacy").map(String::as_str),
         Some("这是一个超过十六个字符的旧版超长备注名称")
     );
+    let disabled: Settings = serde_json::from_str(r#"{"auto_check_update": false}"#).unwrap();
+    assert!(!disabled.auto_check_update);
 }
