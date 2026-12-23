@@ -59,6 +59,52 @@ Copy-Item -LiteralPath target\release\FocusWindow.exe -Destination dist\FocusWin
 
 测试需要交互式 Windows 会话，全部窗口回归均在独立隔离桌面使用模拟微信/QQ 客户端运行（覆盖双微信 + 单 QQ 混合接入、无标题栏布局、八向缩放、悬浮栏与键盘交互、432/400 DIP 弹窗并发安全、未读筛选与跨账号遍历、断屏工作区恢复与退出释放），不接管真实私人账号。可通过 `MOW_TEST_FRAMES=<dir>` 导出运行期真实窗口与弹层截图。
 
+## macOS 原生版（macOS 13.0+ Universal）
+
+仓库 `macos/` 目录提供零第三方依赖的原生 Swift / AppKit / SwiftUI 版本，支持 Apple Silicon (`arm64`) 与 Intel (`x86_64`) 通用二进制，沿用 Orbit 灵动悬浮侧栏视觉风格（收起 88 pt / 展开 216 pt、亮/暗双色板、6 色色盘与微信/QQ 矢量图标）。
+
+### 与 Windows 版的架构差异
+
+- **贴边吸附伪融合侧栏**：macOS WindowServer 不允许跨进程嵌入 `NSWindow`，因此 macOS 版通过标准辅助功能接口（`AXUIElement` + `AXObserver`）将 Focus Window 悬浮侧栏贴合在当前选中微信/QQ 窗口左侧，实现双向移动与高度同步、账号切换时自动聚焦当前窗口并隐藏其余已接入窗口，弹出或退出应用前自动恢复全部窗口。
+- **配置与未读路由对齐**：配置文件保存于 `~/Library/Application Support/FocusWindow/FocusWindow.json`，兼容 Windows 版主题编码、16 UTF-16 单元备注校验（保留旧长备注不静默截断）、空闲最小正整数编号复用与按未读数降序路由。
+- **多开启动**：通过系统 `/usr/bin/open -n -a <WeChat.app|QQ.app>` 启动独立客户端实例（默认检测 `/Applications/`，缺失时可手动选择 `.app`）。
+
+### 隐私与权限边界
+
+- **仅申请「辅助功能（Accessibility）」权限**：用于发现微信（`com.tencent.xinWeChat`）与 QQ（`com.tencent.qq`）顶层窗口、同步贴边几何位置、读取标题未读数以及安全只读读取 Dock 角标（`AXStatusLabel`，失败静默降级）。
+- **绝不申请「屏幕录制（Screen Recording）」权限**：不调用任何截屏、像素采样或进程内存读取接口，不读取聊天正文或账号凭据；侧栏标识默认采用备注首字/编号（配合 6 色色盘）或用户自选本地图片头像。
+
+### macOS 侧栏快捷键
+
+| 快捷键 | 作用 |
+| --- | --- |
+| ⌥ B | 收起 / 展开左侧悬浮栏 |
+| ⌥ U | 切换「只看未读」筛选 |
+| ⌥ ↓ | 跳到下一个有未读的账号 |
+| ⌘ R / F5 | 刷新发现独立窗口 |
+| F2 | 修改当前账号备注与标识 |
+| ⌘ ↑ / ⌘ ↓ | 调整账号排序（未读筛选激活时禁用） |
+| Esc | 关闭当前浮层弹窗 |
+
+快捷键仅在焦点位于 Focus Window 侧栏且非文本输入区时生效。
+
+### macOS 本地构建与 GitHub Actions 自动出包
+
+在 macOS 13+（Xcode / Swift 5.9+）环境下执行：
+
+```bash
+cd macos
+swift test
+bash scripts/build-dmg.sh --universal
+```
+
+构建产物位于 `macos/dist/`，包含：
+- `Focus Window.app`（ad-hoc 签名通用包）
+- `FocusWindow-macOS-universal.dmg`（内含 `Applications` 快捷方式）
+- `FocusWindow-macOS-universal.app.zip`
+
+仓库已配置 `.github/workflows/macos-build.yml`，在 `macos-latest` 上自动执行单测与通用 DMG/ZIP 打包；手动触发 `workflow_dispatch` 或发布 GitHub Release 时可自动产出并附加 macOS 安装包。
+
 ## 致谢与社区
 
 项目开源发布与交流认可 [LINUX DO](https://linux.do) 社区。

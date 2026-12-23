@@ -1,3 +1,5 @@
 /work/
 /dist/
 /target/
+/macos/.build/
+/macos/dist/
