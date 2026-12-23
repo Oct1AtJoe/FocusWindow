@@ -688,10 +688,45 @@ impl App {
             .fold(0, u32::saturating_add)
     }
 
+    fn sync_toast_render(&self) {
+        let active = self.toast.is_some();
+        RENDER.with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                if let Some(r) = s.as_mut() {
+                    r.toast_active = active;
+                }
+            }
+        });
+    }
+
+    unsafe fn clear_toast(&mut self) {
+        KillTimer(self.host, TOAST_TIMER);
+        self.toast = None;
+        self.toast_win.hide();
+        self.sync_toast_render();
+    }
+
+    unsafe fn expire_toast_if_due(&mut self) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(2400))
+        {
+            self.clear_toast();
+        } else if self.toast.is_none() && self.toast_win.is_visible() {
+            self.toast_win.hide();
+        }
+    }
+
     unsafe fn show_toast(&mut self, msg: impl Into<String>) {
+        if IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0 {
+            self.clear_toast();
+            return;
+        }
         let text = msg.into();
         self.toast_win.show(self.host, self.dark, &text);
         self.toast = Some((text, Instant::now()));
+        self.sync_toast_render();
         SetTimer(self.host, TOAST_TIMER, 2400, None);
     }
 
@@ -2973,12 +3008,11 @@ impl App {
                 return None;
             }
             WM_TIMER if wp == SCAN_TIMER => self.scan(),
-            WM_TIMER if wp == BADGE_TIMER => self.sample(),
-            WM_TIMER if wp == TOAST_TIMER => {
-                KillTimer(w, TOAST_TIMER);
-                self.toast = None;
-                self.toast_win.hide();
+            WM_TIMER if wp == BADGE_TIMER => {
+                self.expire_toast_if_due();
+                self.sample();
             }
+            WM_TIMER if wp == TOAST_TIMER => self.clear_toast(),
             WM_TIMER if wp == ANIM_TIMER => self.tick_anim(),
             WM_TIMER if wp == CLIENT_DRAG_TIMER => self.tick_client_drag(),
             WM_TIMER if wp == DBLCLK_MAX_TIMER => self.finish_pane_dblclk_maximize(),
@@ -3122,6 +3156,7 @@ impl App {
                 KillTimer(w, FIT_TIMER);
             }
             WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+                self.clear_toast();
                 if GetFocus() != w {
                     SetFocus(w);
                 }
@@ -3132,6 +3167,7 @@ impl App {
             }
             WM_SIZE if wp as u32 != SIZE_MINIMIZED => {
                 KillTimer(w, PARK_TIMER);
+                self.expire_toast_if_due();
                 let restored = self.layout_inner(false);
                 if !self.resizing && matches!(wp as u32, SIZE_MAXIMIZED | SIZE_RESTORED) {
                     self.save_window_rect();
@@ -3183,6 +3219,7 @@ impl App {
                         self.pulse.icon(),
                     )
                 {
+                    self.clear_toast();
                     if GetFocus() != w {
                         SetFocus(w);
                     }

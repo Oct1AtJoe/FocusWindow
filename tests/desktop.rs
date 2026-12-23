@@ -4532,3 +4532,114 @@ fn startup_auto_attach_policy_and_boundaries() {
         println!("PASS: startup auto-attach default on (with QQ TSF), one-shot boundary, direct toggle, explicit false, and --updated-from isolation");
     });
 }
+
+#[test]
+fn startup_auto_attach_toast_auto_hides_and_never_resurrects() {
+    test_desktop("startup-toast-hide", |exe, mock, label| unsafe {
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+        let qq_proc = spawn(&qq, "--exact mock_qq", label);
+        let mut q = null_mut();
+        let mut q_extra = null_mut();
+        wait_for("QQ ready for toast test", || {
+            q = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            q_extra = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            !q.is_null() && !q_extra.is_null()
+        });
+        ShowWindowAsync(q_extra, SW_HIDE);
+        wait_for("extra QQ hidden", || IsWindowVisible(q_extra) == 0);
+        send(q, MOCK_CHROMIUM_MODE, 1, 0);
+
+        let toast_visible = || {
+            let t = FindWindowW(w!("FocusWindow.Toast"), null());
+            !t.is_null() && IsWindowVisible(t) != 0
+        };
+        let toast_active = |host: HWND| (send(host, QUERY_STATE, 4, 0) & 8) != 0;
+        let config = exe.with_extension("json");
+
+        // 1) 非最大化与最大化启动自动接入 3 个窗口：Toast 先显示，超时后真实隐藏且 toast_active 归零。
+        for (tag, cfg_json) in [
+            ("non-maximized", r#"{"maximized":false}"#),
+            ("maximized", r#"{"maximized":true}"#),
+        ] {
+            fs::write(&config, cfg_json).unwrap();
+            SetForegroundWindow(wx1);
+            let app = spawn(exe, "", label);
+            let host = find(&app, w!("FocusWindow.Host"));
+            wait_for(tag, || {
+                IsWindowVisible(host) != 0
+                    && list_count(host) == 3
+                    && !GetParent(wx1).is_null()
+                    && !GetParent(wx2).is_null()
+                    && !GetParent(q).is_null()
+            });
+            wait_for("startup toast visible", || toast_visible() && toast_active(host));
+            wait_for("startup toast auto-hidden", || {
+                !toast_visible() && !toast_active(host)
+            });
+            let toast = FindWindowW(w!("FocusWindow.Toast"), null());
+            assert!(
+                toast.is_null() || IsWindowVisible(toast) == 0,
+                "{tag}: FocusWindow.Toast must be invisible after timeout"
+            );
+            assert!(
+                !toast_active(host),
+                "{tag}: QUERY_STATE toast_active must clear after timeout"
+            );
+            send(host, WM_COMMAND, 202, 0);
+            assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        }
+
+        // 2) Toast 显示期间最小化宿主并等待超时后还原：绝不因 Win32 WFHIDDENPOPUP 复活，且后续 Toast 仍可正常重建并自动隐藏。
+        fs::write(&config, r#"{"maximized":false}"#).unwrap();
+        SetForegroundWindow(wx1);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("3 attached for minimize test", || {
+            IsWindowVisible(host) != 0
+                && list_count(host) == 3
+                && !GetParent(wx1).is_null()
+                && !GetParent(wx2).is_null()
+                && !GetParent(q).is_null()
+        });
+        wait_for("toast visible before minimize", || {
+            toast_visible() && toast_active(host)
+        });
+        send(host, WM_COMMAND, 116, 0); // ui::WIN_MIN
+        wait_for("host minimized and toast cleared", || {
+            IsIconic(host) != 0 && !toast_visible() && !toast_active(host)
+        });
+        thread::sleep(Duration::from_millis(2600));
+        send(host, WM_COMMAND, 207, 0); // desktop::RESTORE_NORMAL
+        wait_for("host restored", || {
+            IsIconic(host) == 0 && IsWindowVisible(host) != 0
+        });
+        thread::sleep(Duration::from_millis(400));
+        assert!(
+            !toast_visible() && !toast_active(host),
+            "FocusWindow.Toast must never resurrect after host restore"
+        );
+
+        // 验证销毁后再次触发 Toast（未读筛选切换）可正常重建显示并再次超时隐藏。
+        send(host, WM_COMMAND, 112, 0); // ui::FILTER_UNREAD
+        wait_for("toast recreated after restore", || {
+            toast_visible() && toast_active(host)
+        });
+        wait_for("recreated toast auto-hidden", || {
+            !toast_visible() && !toast_active(host)
+        });
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(qq_proc);
+        drop(wx1_proc);
+        drop(wx2_proc);
+        fs::remove_file(qq).unwrap();
+        let _ = fs::remove_file(config);
+        println!("PASS: startup auto-attach toast auto-hides (normal/maximized), never resurrects after minimize/restore, and recreates cleanly");
+    });
+}
