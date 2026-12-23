@@ -12,7 +12,6 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
 
 pub const PULSE: usize = 3;
-pub const RESTORE: usize = 4;
 pub const TRAY_INPUT: usize = 5;
 pub const PULSE_STATE: u32 = WM_APP + 7;
 pub const TRAY_FLASH_READY: u32 = WM_APP + 17;

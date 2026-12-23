@@ -1467,12 +1467,21 @@ unsafe fn notification_routes(host: HWND, first: HWND, second: HWND) {
     attention(second);
     assert_eq!(total_unread(), 1);
     send(host, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
-    wait_for("taskbar restores newest account", || {
+    wait_for("taskbar restore keeps current first", || {
+        IsIconic(host) == 0 && current() == 0 && in_host(host, first)
+    });
+    thread::sleep(Duration::from_millis(320));
+    assert_eq!(current(), 0, "taskbar restore must not switch away from first");
+    assert!(in_host(host, first), "taskbar restore must keep first visible");
+    assert_eq!(total_unread(), 1, "taskbar restore must keep background unread");
+    blinking();
+    tray();
+    wait_for("tray opens pending second after taskbar restore", || {
         current() == 1 && IsIconic(host) == 0 && in_host(host, second)
     });
     assert_eq!(total_unread(), 0);
     stopped();
-    println!("PASS: taskbar restore selects newest account and deactivates child on minimize");
+    println!("PASS: taskbar restore keeps current account & unread pulse, tray opens pending second");
 
     // 规范第 06 节：同为纯提醒（均计 1）时按侧栏顺序优先，另一个账号继续闪烁；总未读数相加为 2。
     attention(first);
@@ -3673,8 +3682,8 @@ fn wechat_non_chat_pages_return_on_unread_wake() {
         send(active, WM_SETTEXT, 0, w!("微信") as _);
         wait_for("discover unread cleared", || send(host, WM_APP + 7, 0, 0) == 0);
 
-        // 2) 停在「通讯录」页（无 XTableView），失活后来新消息，经鼠标点击激活 (WM_ACTIVATE WA_CLICKACTIVE=2) 恢复，
-        // 须触发 notify::RESTORE 自动切回消息页并点中 102。
+        // 2) 停在「通讯录」页（无 XTableView），失活后来新消息，经鼠标点击激活 (WM_ACTIVATE WA_CLICKACTIVE=2) 切回时，
+        // 绝不自动切回消息页或跳会话；随后点托盘图标才切回消息页并点中 102。
         send(active, MOCK_SESSIONS, 4, 0);
         send(host, WM_ACTIVATE, WA_INACTIVE as usize, 0);
         thread::sleep(Duration::from_millis(350));
@@ -3683,7 +3692,20 @@ fn wechat_non_chat_pages_return_on_unread_wake() {
             send(host, WM_APP + 7, 0, 0) & 1 != 0
         });
         send(host, WM_ACTIVATE, WA_CLICKACTIVE as usize, 0);
-        wait_for("contacts page returns to chat via WA_CLICKACTIVE", || {
+        thread::sleep(Duration::from_millis(320));
+        assert!(in_host(host, active), "WA_CLICKACTIVE must keep active account");
+        assert_eq!(
+            send(active, MOCK_LAST_SESSION, 0, 0),
+            0,
+            "WA_CLICKACTIVE must not auto-jump contacts page to chat"
+        );
+        assert_ne!(
+            send(host, WM_APP + 7, 0, 0) & 1,
+            0,
+            "WA_CLICKACTIVE must keep tray pulse running"
+        );
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("contacts page returns to chat via tray click", || {
             in_host(host, active) && send(active, MOCK_LAST_SESSION, 0, 0) == 102
         });
         send(active, WM_SETTEXT, 0, w!("微信") as _);
@@ -3718,7 +3740,96 @@ fn wechat_non_chat_pages_return_on_unread_wake() {
         drop(wx_proc);
         drop(wx2_proc);
         let _ = fs::remove_file(exe.with_extension("json"));
-        println!("PASS: WeChat discover/contacts pages switch back to chat on client_event & WA_CLICKACTIVE");
+        println!("PASS: WeChat discover/contacts pages switch back to chat on client_event, tray & sidebar switch (not WA_CLICKACTIVE)");
+    });
+}
+
+#[test]
+fn reactivate_keeps_active_wechat_with_background_unread() {
+    test_desktop("reactivate-bg-unread", |exe, mock, label| unsafe {
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("two wechat discovered", || list_count(host) == 2);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("both attached", || {
+            GetAncestor(wx1, GA_ROOT) == host && GetAncestor(wx2, GA_ROOT) == host
+        });
+        let (wx_a, wx_b) = if in_host(host, wx1) {
+            (wx1, wx2)
+        } else {
+            (wx2, wx1)
+        };
+        let idx_of = |target: HWND| -> usize {
+            (0..2)
+                .find(|&i| send(host, QUERY_STATE, 7, i as isize) == target as usize)
+                .unwrap()
+        };
+        let idx_a = idx_of(wx_a);
+        let idx_b = idx_of(wx_b);
+
+        // 微信 B 停在会话列表并收到未读消息，当前仍停留在微信 A。
+        send(wx_b, MOCK_SESSIONS, 1, 0);
+        send(wx_b, MOCK_LAST_SESSION, 1, 0);
+        send(wx_b, WM_SETTEXT, 0, w!("微信 (2)") as _);
+        wait_for("wx_b unread triggers tray pulse", || {
+            send(host, WM_APP + 7, 0, 0) & 1 != 0
+        });
+
+        // 宿主切去其他软件再经 WA_CLICKACTIVE / WA_ACTIVE 切回：必须留在微信 A，不跳微信 B，不点会话，托盘继续闪烁。
+        for (tag, mode) in [("WA_CLICKACTIVE", WA_CLICKACTIVE), ("WA_ACTIVE", WA_ACTIVE)] {
+            send(host, WM_ACTIVATE, WA_INACTIVE as usize, 0);
+            send(host, WM_ACTIVATE, mode as usize, 0);
+            thread::sleep(Duration::from_millis(320));
+            assert_eq!(
+                active_idx(host),
+                idx_a as isize,
+                "{tag} must stay on active wechat A"
+            );
+            assert!(in_host(host, wx_a), "{tag} must keep wechat A visible");
+            assert_eq!(
+                send(wx_b, MOCK_LAST_SESSION, 0, 0),
+                0,
+                "{tag} must not click unread session in background wechat B"
+            );
+            assert_ne!(
+                send(host, WM_APP + 7, 0, 0) & 1,
+                0,
+                "{tag} must preserve pending tray pulse for wechat B"
+            );
+        }
+
+        // 手动切到微信 B：切换到微信 B 并点中未读对话 102。
+        send(host, WM_APP + 4, idx_b, 0);
+        wait_for("manual switch to wechat B focuses unread session 102", || {
+            in_host(host, wx_b) && send(wx_b, MOCK_LAST_SESSION, 0, 0) == 102
+        });
+
+        // 切回微信 A，重新给微信 B 产生未读，再点击托盘闪烁图标：切到微信 B 并点中未读对话 102。
+        send(wx_b, WM_SETTEXT, 0, w!("微信") as _);
+        wait_for("wx_b unread cleared", || send(host, WM_APP + 7, 0, 0) == 0);
+        send(host, WM_APP + 4, idx_a, 0);
+        wait_for("switched back to wechat A", || in_host(host, wx_a));
+        send(wx_b, MOCK_LAST_SESSION, 1, 0);
+        send(wx_b, WM_SETTEXT, 0, w!("微信 (1)") as _);
+        wait_for("wx_b pending again", || {
+            send(host, WM_APP + 7, 0, 0) & 1 != 0
+        });
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("tray click opens unread wechat B and focuses 102", || {
+            in_host(host, wx_b) && send(wx_b, MOCK_LAST_SESSION, 0, 0) == 102
+        });
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(wx1_proc);
+        drop(wx2_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: reactivating host keeps active wechat A with background unread; manual switch & tray open wechat B 102");
     });
 }
 

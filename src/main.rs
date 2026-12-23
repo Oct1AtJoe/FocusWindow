@@ -189,7 +189,6 @@ struct App {
     account_tx: std::sync::mpsc::SyncSender<client::UiaRequest>,
     account_rx: std::sync::mpsc::Receiver<client::AccountResult>,
     control_guard: Option<Instant>,
-    suppress_restore_until: Option<Instant>,
     client_drag: Option<ClientDrag>,
     last_pane_click: Option<(HWND, POINT, u64)>,
     last_pane_input: Option<Instant>,
@@ -278,7 +277,6 @@ impl App {
             account_tx,
             account_rx,
             control_guard: None,
-            suppress_restore_until: None,
             client_drag: None,
             last_pane_click: None,
             last_pane_input: None,
@@ -1004,7 +1002,7 @@ impl App {
     }
 
     unsafe fn pending(&self) -> Option<usize> {
-        // 规范第 06 节：管理器托盘与任务栏未读直达按有效未读数降序，同数按侧栏顺序优先（纯红点保底计 1）。
+        // 规范第 06 节：管理器托盘未读直达按有效未读数降序，同数按侧栏顺序优先（纯红点保底计 1）。
         let candidates: Vec<(usize, u32)> = self
             .clients
             .iter()
@@ -1275,7 +1273,6 @@ impl App {
         self.active_id = Some(target_id);
         self.focused_id = Some(target_id);
         if activate && self.clients[i].embedded.is_some() {
-            KillTimer(self.host, notify::RESTORE);
             self.clients[i].acknowledge();
             self.tray_flash.acknowledge(self.clients[i].number);
         }
@@ -2247,16 +2244,13 @@ impl App {
 
     unsafe fn show(&mut self, target: Option<usize>) {
         client::cancel_focus_unread();
-        KillTimer(self.host, notify::RESTORE);
         KillTimer(self.host, PARK_TIMER);
-        self.suppress_restore_until = Some(Instant::now() + Duration::from_millis(300));
         if let Some(i) = target.filter(|&i| i < self.clients.len()) {
             if IsWindowVisible(self.host) != 0
                 && IsIconic(self.host) == 0
                 && self.active_index() != Some(i)
             {
                 SetForegroundWindow(self.host);
-                KillTimer(self.host, notify::RESTORE);
                 self.select(i, true);
                 return;
             }
@@ -2286,7 +2280,6 @@ impl App {
             },
         );
         SetForegroundWindow(self.host);
-        KillTimer(self.host, notify::RESTORE);
         self.layout();
         if let Some(idx) = self.active_index() {
             if self.clients[idx].embedded.is_some() {
@@ -3045,28 +3038,12 @@ impl App {
             notify::PULSE_STATE => {
                 return Some(self.pulse.state_bits() | ((self.total_unread() as isize) << 8));
             }
-            WM_TIMER if wp == notify::RESTORE => {
-                KillTimer(w, notify::RESTORE);
-                if IsWindowVisible(w) != 0 && IsIconic(w) == 0 {
-                    if let Some(i) = self.pending() {
-                        self.select(i, true);
-                        self.focus_unread(i, false);
-                    }
-                }
-            }
             WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
-                KillTimer(w, notify::RESTORE);
                 self.hover_card.hide();
                 self.deactivate_all();
                 return None;
             }
             WM_ACTIVATE if (wp & 0xffff) as u32 != WA_INACTIVE && (wp >> 16) == 0 => {
-                let suppressed = self
-                    .suppress_restore_until
-                    .is_some_and(|until| Instant::now() < until);
-                if !suppressed && self.pending().is_some() {
-                    SetTimer(w, notify::RESTORE, 180, None);
-                }
                 if self.current().is_some_and(|c| c.parked())
                     && IsWindowVisible(w) != 0
                     && IsIconic(w) == 0
@@ -3081,15 +3058,6 @@ impl App {
             WM_SETFOCUS => {
                 if self.focus_current_client(false) {
                     return Some(0);
-                }
-                return None;
-            }
-            WM_SYSCOMMAND if wp as u32 & 0xfff0 == SC_RESTORE && IsIconic(w) != 0 => {
-                let suppressed = self
-                    .suppress_restore_until
-                    .is_some_and(|until| Instant::now() < until);
-                if !suppressed && self.pending().is_some() {
-                    SetTimer(w, notify::RESTORE, 180, None);
                 }
                 return None;
             }
@@ -3200,7 +3168,6 @@ impl App {
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => self.theme(),
             WM_CLOSE => {
-                KillTimer(w, notify::RESTORE);
                 self.save_window_rect();
                 if self.tray
                     && desktop::tray(
