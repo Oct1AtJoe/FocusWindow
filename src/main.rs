@@ -569,6 +569,28 @@ impl App {
         }
     }
 
+    unsafe fn focus_current_client(&self, notify_activate: bool) -> bool {
+        if self.modal_open
+            || self.keyboard_focus
+            || self.client_drag.is_some()
+            || IsWindowVisible(self.host) == 0
+            || IsIconic(self.host) != 0
+        {
+            return false;
+        }
+        let Some(c) = self.current().filter(|c| c.embedded.is_some() && !c.parked()) else {
+            return false;
+        };
+        let focused = c.focus_embedded();
+        if notify_activate && focused {
+            PostMessageW(c.hwnd, WM_NCACTIVATE, 1, 0);
+            if c.kind != Kind::Qq {
+                PostMessageW(c.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+            }
+        }
+        focused
+    }
+
     unsafe fn save(&mut self) {
         if let Err(e) = self.settings.save() {
             self.show_toast(format!("配置保存失败，本次设置可能无法保留：{e}"));
@@ -672,12 +694,12 @@ impl App {
         restored
     }
 
-    unsafe fn layout_inner(&mut self, reorder: bool) {
+    unsafe fn layout_inner(&mut self, reorder: bool) -> bool {
         let restored = !self.resizing && self.sync_surfaces();
         let reorder = reorder || restored;
         self.sync_render();
         if IsIconic(self.host) != 0 {
-            return;
+            return restored;
         }
         let area = ui::embed_area(self.host, self.settings.collapsed);
         self.position_clients(area, reorder);
@@ -696,6 +718,7 @@ impl App {
         } else {
             InvalidateRect(self.host, null(), 0);
         }
+        restored
     }
 
     unsafe fn position_clients(&self, area: RECT, reorder: bool) {
@@ -957,9 +980,7 @@ impl App {
         }
         self.save();
         self.layout_inner(false);
-        if let Some(c) = self.current().filter(|c| c.embedded.is_some()) {
-            SetFocus(c.hwnd);
-        }
+        self.focus_current_client(false);
     }
 
     unsafe fn scan(&mut self) {
@@ -1430,7 +1451,7 @@ impl App {
             {
                 return;
             }
-            if hwnd != c.hwnd {
+            if c.kind != Kind::Qq && hwnd != c.hwnd {
                 c.focus = hwnd;
             }
             if self.active_index() == Some(i)
@@ -1621,16 +1642,31 @@ impl App {
         self.client_drag = Some(drag);
     }
 
-    unsafe fn handle_pane_input(&mut self) {
+    unsafe fn focus_clicked_pane(&mut self, pane: HWND) {
+        if self.keyboard_focus {
+            self.keyboard_focus = false;
+            self.redraw_host();
+        }
+        if self
+            .current()
+            .is_some_and(|c| c.embedded.as_ref().is_some_and(|e| e.pane == pane))
+        {
+            self.focus_current_client(false);
+        }
+    }
+
+    unsafe fn handle_pane_input(&mut self, pane: HWND) {
         client::cancel_focus_unread();
         self.last_pane_input = Some(Instant::now());
         self.last_pane_click = None;
+        self.focus_clicked_pane(pane);
     }
 
     unsafe fn handle_pane_click(&mut self, pane: HWND, lp: isize) {
         // 第一时间取消挂起中的 UIA FocusUnread 并刷新前台交互静默期，绝不抢点或阻塞用户对话点击。
         client::cancel_focus_unread();
         self.last_pane_input = Some(Instant::now());
+        self.focus_clicked_pane(pane);
         if self.resizing
             || self.modal_open
             || self.client_drag.is_some()
@@ -2181,6 +2217,7 @@ impl App {
                 if self.keyboard_focus {
                     self.keyboard_focus = false;
                     self.redraw_host();
+                    self.focus_current_client(false);
                     return true;
                 }
                 false
@@ -2606,14 +2643,31 @@ impl App {
                 self.deactivate_all();
                 return None;
             }
-            WM_ACTIVATE | WM_SYSCOMMAND
-                if (m == WM_ACTIVATE
-                    && (wp & 0xffff) as u32 != WA_INACTIVE
-                    && (wp >> 16) == 0)
-                    || (m == WM_SYSCOMMAND
-                        && wp as u32 & 0xfff0 == SC_RESTORE
-                        && IsIconic(w) != 0) =>
-            {
+            WM_ACTIVATE if (wp & 0xffff) as u32 != WA_INACTIVE && (wp >> 16) == 0 => {
+                let suppressed = self
+                    .suppress_restore_until
+                    .is_some_and(|until| Instant::now() < until);
+                if !suppressed && self.pending().is_some() {
+                    SetTimer(w, notify::RESTORE, 180, None);
+                }
+                if self.current().is_some_and(|c| c.parked())
+                    && IsWindowVisible(w) != 0
+                    && IsIconic(w) == 0
+                {
+                    self.layout_inner(false);
+                }
+                if self.focus_current_client(true) {
+                    return Some(0);
+                }
+                return None;
+            }
+            WM_SETFOCUS => {
+                if self.focus_current_client(false) {
+                    return Some(0);
+                }
+                return None;
+            }
+            WM_SYSCOMMAND if wp as u32 & 0xfff0 == SC_RESTORE && IsIconic(w) != 0 => {
                 let suppressed = self
                     .suppress_restore_until
                     .is_some_and(|until| Instant::now() < until);
@@ -2670,7 +2724,7 @@ impl App {
             }
             client::ACCOUNT_READY => self.apply_accounts(),
             client::PANE_CLICK => self.handle_pane_click(wp as HWND, lp),
-            client::PANE_INPUT => self.handle_pane_input(),
+            client::PANE_INPUT => self.handle_pane_input(wp as HWND),
             CLIENT_EVENT => self.client_event(wp as u32, lp as HWND),
             WM_ENTERSIZEMOVE => {
                 self.resizing = true;
@@ -2688,9 +2742,12 @@ impl App {
             }
             WM_SIZE if wp as u32 != SIZE_MINIMIZED => {
                 KillTimer(w, PARK_TIMER);
-                self.layout_inner(false);
+                let restored = self.layout_inner(false);
                 if !self.resizing && matches!(wp as u32, SIZE_MAXIMIZED | SIZE_RESTORED) {
                     self.save_window_rect();
+                    if (restored || GetFocus() == w) && (GetActiveWindow() == w || GetFocus() == w) {
+                        self.focus_current_client(true);
+                    }
                 }
             }
             WM_MOVE if !self.resizing && self.client_drag.is_none() && IsIconic(w) == 0 => {
@@ -2707,7 +2764,9 @@ impl App {
                 self.save_window_rect();
                 self.layout_inner(false);
             }
-            RESIZE => self.layout_inner(false),
+            RESIZE => {
+                self.layout_inner(false);
+            }
             WM_DPICHANGED => {
                 let r = *(lp as *const RECT);
                 SetWindowPos(
@@ -3247,7 +3306,10 @@ unsafe fn run_pending_modal(host: HWND) {
                                         }
                                     }
                                     2 => app.queue_modal(PendingModal::RenameAccount(cid)),
-                                    3 => app.pin_first_by_id(cid),
+                                    3 => {
+                                        app.pin_first_by_id(cid);
+                                        app.focus_current_client(false);
+                                    }
                                     4 => app.locate_by_id(cid),
                                     5 => {
                                         app.pop_by_id(cid);
@@ -3273,6 +3335,8 @@ unsafe fn run_pending_modal(host: HWND) {
                     app.command(desktop::EXIT, 0);
                 } else if let Some(next_modal) = followup {
                     app.queue_modal(next_modal);
+                } else if GetActiveWindow() == host || GetFocus() == host {
+                    app.focus_current_client(true);
                 }
             }
         }

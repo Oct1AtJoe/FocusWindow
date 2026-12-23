@@ -38,6 +38,8 @@ const MOCK_SESSIONS: u32 = WM_APP + 10;
 const MOCK_LAST_SESSION: u32 = WM_APP + 11;
 const MOCK_MOVE_INFO: u32 = WM_APP + 12;
 const MOCK_NCHITTEST_COUNT: u32 = WM_APP + 13;
+const MOCK_CHROMIUM_MODE: u32 = WM_APP + 14;
+const MOCK_IME_DIAG: u32 = WM_APP + 15;
 
 unsafe extern "system" fn mock_list_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     if m == WM_COMMAND {
@@ -192,15 +194,42 @@ unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -
 unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     match m {
         WM_ACTIVATE => {
-            let state = if (wp as u16) == (WA_INACTIVE as u16) {
-                1usize
-            } else {
-                2usize
-            };
+            let active = (wp as u16) != (WA_INACTIVE as u16);
+            let state = if active { 2usize } else { 1usize };
             SetPropW(w, w!("MOW_ACT"), state as HANDLE);
+            if !GetPropW(w, w!("MOW_CHROMIUM")).is_null() {
+                let top_level = (GetWindowLongW(w, GWL_STYLE) as u32 & WS_CHILD) == 0;
+                if top_level {
+                    SetPropW(w, w!("MOW_TSF_ACTIVE"), usize::from(active) as HANDLE);
+                }
+                if active && GetActiveWindow() != w && GetFocus() != w {
+                    SetPropW(w, w!("MOW_BAD_ACTIVATE"), 1 as HANDLE);
+                }
+            }
             DefWindowProcW(w, m, wp, lp)
         }
         MOCK_ACTIVE_STATE => GetPropW(w, w!("MOW_ACT")) as isize,
+        MOCK_CHROMIUM_MODE => {
+            SetPropW(w, w!("MOW_CHROMIUM"), wp as HANDLE);
+            if wp != 0 {
+                let active = GetActiveWindow() == w;
+                SetPropW(w, w!("MOW_TSF_ACTIVE"), usize::from(active) as HANDLE);
+                RemovePropW(w, w!("MOW_BAD_ACTIVATE"));
+                RemovePropW(w, w!("MOW_MOVE_HIDDEN"));
+            }
+            0
+        }
+        MOCK_IME_DIAG => match wp {
+            0 => GetPropW(w, w!("MOW_TSF_ACTIVE")) as isize,
+            1 => GetPropW(w, w!("MOW_BAD_ACTIVATE")) as isize,
+            2 => GetPropW(w, w!("MOW_MOVE_HIDDEN")) as isize,
+            3 => {
+                RemovePropW(w, w!("MOW_BAD_ACTIVATE"));
+                RemovePropW(w, w!("MOW_MOVE_HIDDEN"));
+                0
+            }
+            _ => 0,
+        },
         WM_MOVE => {
             let cnt = (GetPropW(w, w!("MOW_MOVE_CNT")) as usize).saturating_add(1);
             SetPropW(w, w!("MOW_MOVE_CNT"), cnt as HANDLE);
@@ -208,6 +237,8 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             let x = (lp & 0xffff) as i16 as i32;
             if x < -100 {
                 SetPropW(w, w!("MOW_MOVE_OFFSCREEN"), 1 as HANDLE);
+            } else if !GetPropW(w, w!("MOW_CHROMIUM")).is_null() && IsWindowVisible(w) == 0 {
+                SetPropW(w, w!("MOW_MOVE_HIDDEN"), 1 as HANDLE);
             }
             DefWindowProcW(w, m, wp, lp)
         }
@@ -219,6 +250,7 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 RemovePropW(w, w!("MOW_MOVE_CNT"));
                 RemovePropW(w, w!("MOW_MOVE_LP"));
                 RemovePropW(w, w!("MOW_MOVE_OFFSCREEN"));
+                RemovePropW(w, w!("MOW_MOVE_HIDDEN"));
                 0
             }
             _ => 0,
@@ -307,7 +339,9 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             0
         }
         WM_SETFOCUS => {
-            SetFocus(GetDlgItem(w, 42));
+            if GetPropW(w, w!("MOW_CHROMIUM")).is_null() {
+                SetFocus(GetDlgItem(w, 42));
+            }
             0
         }
         WM_PAINT => {
@@ -3924,5 +3958,180 @@ fn pane_click_gates_nchittest_and_cancels_focus_unread() {
         drop(wx2_proc);
         let _ = fs::remove_file(exe.with_extension("json"));
         println!("PASS: pane y<=64 DIP gate skips body WM_NCHITTEST, pane click cancels pending FocusUnread, nonblocking window_count");
+    });
+}
+
+#[test]
+fn qq_ime_focus_activation_and_unpark_order() {
+    test_desktop("qq-ime-focus", |exe, mock, label| unsafe {
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let qq_proc = spawn(&qq, "--exact mock_qq", label);
+        let mut q = null_mut();
+        let mut q_extra = null_mut();
+        wait_for("QQ windows ready for ime focus test", || {
+            q = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            q_extra = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            !q.is_null() && !q_extra.is_null()
+        });
+        ShowWindowAsync(q_extra, SW_HIDE);
+        wait_for("extra QQ hidden", || IsWindowVisible(q_extra) == 0);
+        // 模拟真实 Chromium/QQ NT：焦点停留在 Chrome_WidgetWin_1 本体，且仅顶层窗口处理 WM_ACTIVATE。
+        send(q, MOCK_CHROMIUM_MODE, 1, 0);
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("host discovered wx and qq", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+        // 接入前让宿主处于前台，使 QQ 先作为顶层窗口失活（模拟用户切到 FocusWindow 点“接入”）。
+        SetForegroundWindow(host);
+        wait_for("QQ deactivated as top-level before attach", || {
+            send(q, MOCK_IME_DIAG, 0, 0) == 0
+        });
+
+        let qq_idx = if send(host, QUERY_STATE, 7, 0) == q as usize {
+            0
+        } else {
+            1
+        };
+        let wx_idx = 1 - qq_idx;
+        send(host, WM_APP + 4, qq_idx, 0);
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("QQ attached with top-level TSF activation and focus on hwnd", || {
+            GetAncestor(q, GA_ROOT) == host
+                && in_host(host, q)
+                && focus(q) == q
+                && send(q, MOCK_IME_DIAG, 0, 0) == 1
+        });
+        assert_eq!(
+            send(q, MOCK_IME_DIAG, 1, 0),
+            0,
+            "QQ must never receive WM_ACTIVATE(WA_ACTIVE) while unfocused"
+        );
+
+        // 1) 接入微信后给 QQ 启用 D3D 子窗；宿主最小化 -> 超 220ms 离屏停靠 -> 还原，
+        // 须在 e.pane 先可见再发 WM_MOVE，并自动把焦点还给 QQ。
+        assert_eq!(send(q, MOCK_SUB_RENDER, 4, 0), 0);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("wx also attached", || GetAncestor(wx, GA_ROOT) == host);
+        send(host, WM_APP + 4, qq_idx, 0);
+        wait_for("qq active with focus before minimize", || {
+            in_host(host, q) && focus(q) == q
+        });
+
+        ShowWindowAsync(host, SW_MINIMIZE);
+        wait_for("host minimized and QQ parked off-screen", || {
+            IsIconic(host) != 0 && GetAncestor(q, GA_ROOT) != host
+        });
+        send(q, MOCK_MOVE_INFO, 3, 0);
+        ShowWindowAsync(host, SW_RESTORE);
+        SetForegroundWindow(host);
+        wait_for("host restored, QQ unparked with visible WM_MOVE and focus", || {
+            IsIconic(host) == 0
+                && GetAncestor(q, GA_ROOT) == host
+                && in_host(host, q)
+                && focus(q) == q
+                && send(q, MOCK_MOVE_INFO, 1, 0) > 0
+        });
+        assert_eq!(
+            send(q, MOCK_IME_DIAG, 2, 0),
+            0,
+            "unparked QQ must become visible before receiving WM_MOVE"
+        );
+        assert_eq!(send(q, MOCK_IME_DIAG, 1, 0), 0);
+
+        // 2) 宿主失活后恢复 WM_ACTIVATE(WA_CLICKACTIVE) 与 WM_SETFOCUS 时，焦点须归还给 QQ。
+        send(host, WM_ACTIVATE, WA_INACTIVE as usize, 0);
+        send(host, WM_ACTIVATE, WA_CLICKACTIVE as usize, 0);
+        wait_for("WA_CLICKACTIVE restores focus to QQ", || focus(q) == q);
+        assert_eq!(send(q, MOCK_IME_DIAG, 1, 0), 0);
+
+        // 3) 关闭设置弹窗后，焦点须自动归还给 QQ。
+        PostMessageW(host, WM_COMMAND, 104, 0);
+        let mut set_dlg = null_mut();
+        wait_for("settings dialog open", || {
+            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
+        });
+        send(set_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("settings dialog closed and focus returned to QQ", || {
+            IsWindow(set_dlg) == 0 && focus(q) == q
+        });
+
+        // 4) 焦点在 host 且处于键盘导航态时不抢焦点；按 Esc 或点击 QQ pane（左/右键）立刻归还焦点给 QQ；
+        // 非键盘导航态下 host 收到 WM_SETFOCUS 时自动归还焦点给 QQ。
+        let pane = GetParent(q);
+        let host_tid = GetWindowThreadProcessId(host, null_mut());
+        let focus_host = || {
+            let cur_tid = GetCurrentThreadId();
+            let attached = AttachThreadInput(cur_tid, host_tid, 1) != 0;
+            SetFocus(host);
+            if attached {
+                AttachThreadInput(cur_tid, host_tid, 0);
+            }
+        };
+        send(host, WM_KEYDOWN, VK_TAB as usize, 0);
+        focus_host();
+        wait_for("keyboard_focus preserves focus on host", || {
+            focus(host) == host
+        });
+        let dpi = GetDpiForWindow(pane).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let body_lp = (((px(180) as u16) as isize) << 16) | ((px(180) as u16) as isize);
+        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, body_lp);
+        wait_for("left pane click returns focus from host to QQ", || {
+            focus(q) == q
+        });
+        send(host, WM_KEYDOWN, VK_TAB as usize, 0);
+        focus_host();
+        wait_for("keyboard_focus preserves focus on host before right click", || {
+            focus(host) == host
+        });
+        send(pane, WM_PARENTNOTIFY, WM_RBUTTONDOWN as usize, body_lp);
+        wait_for("right pane click returns focus from host to QQ", || {
+            focus(q) == q
+        });
+        send(host, WM_KEYDOWN, VK_TAB as usize, 0);
+        focus_host();
+        wait_for("keyboard_focus preserves focus on host before Esc", || {
+            focus(host) == host
+        });
+        send(host, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("Esc exits keyboard_focus and returns focus to QQ", || {
+            focus(q) == q
+        });
+        focus_host();
+        wait_for("WM_SETFOCUS on host returns focus to QQ when not in keyboard_focus", || {
+            focus(q) == q
+        });
+
+        // 5) 切到微信使 QQ 离屏停靠，再切回 QQ：迁回时先显 pane 再发 WM_MOVE 且焦点归位。
+        send(host, WM_APP + 4, wx_idx, 0);
+        wait_for("switched to wx and QQ parked", || {
+            in_host(host, wx) && GetAncestor(q, GA_ROOT) != host
+        });
+        send(q, MOCK_MOVE_INFO, 3, 0);
+        send(host, WM_APP + 4, qq_idx, 0);
+        wait_for("switch back unparks QQ with visible WM_MOVE and focus", || {
+            GetAncestor(q, GA_ROOT) == host
+                && in_host(host, q)
+                && focus(q) == q
+                && send(q, MOCK_MOVE_INFO, 1, 0) > 0
+        });
+        assert_eq!(send(q, MOCK_IME_DIAG, 2, 0), 0);
+        assert_eq!(send(q, MOCK_IME_DIAG, 1, 0), 0);
+
+        send(q, MOCK_SUB_RENDER, 0, 0);
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(qq_proc);
+        drop(wx_proc);
+        fs::remove_file(qq).unwrap();
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: QQ Chromium TSF top-level activation, focus restore on minimize/activate/modal/pane click, and visible-before-WM_MOVE unpark");
     });
 }

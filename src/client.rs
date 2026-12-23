@@ -39,6 +39,9 @@ pub fn set_pane_theme(dark: bool) {
     PANE_DARK.store(dark, Ordering::Relaxed);
 }
 
+const PANE_KIND_WECHAT: isize = 1;
+const PANE_KIND_QQ: isize = 2;
+
 unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     match m {
         WM_ERASEBKGND => {
@@ -75,6 +78,29 @@ unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             if matches!(ev, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
                 let parent = GetParent(w);
                 if !parent.is_null() {
+                    if IsWindowVisible(w) != 0
+                        && IsWindowVisible(parent) != 0
+                        && IsIconic(parent) == 0
+                        && IsWindowEnabled(parent) != 0
+                        && GetWindowLongW(parent, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0
+                    {
+                        let child = GetWindow(w, GW_CHILD);
+                        if !child.is_null()
+                            && IsWindowVisible(child) != 0
+                            && IsHungAppWindow(child) == 0
+                        {
+                            let cur = GetFocus();
+                            let is_qq = GetWindowLongPtrW(w, GWLP_USERDATA) == PANE_KIND_QQ;
+                            let need_focus = if is_qq {
+                                cur != child
+                            } else {
+                                cur != child && (cur.is_null() || IsChild(child, cur) == 0)
+                            };
+                            if need_focus {
+                                SetFocus(child);
+                            }
+                        }
+                    }
                     let msg = if ev == WM_LBUTTONDOWN {
                         PANE_CLICK
                     } else {
@@ -652,6 +678,14 @@ impl Client {
             self.failed = Some(msg);
             return Err(msg);
         }
+        SetWindowLongPtrW(
+            pane,
+            GWLP_USERDATA,
+            match self.kind {
+                Kind::WeChat => PANE_KIND_WECHAT,
+                Kind::Qq => PANE_KIND_QQ,
+            },
+        );
         let orig_parent = GetParent(w);
         let was_visible = IsWindowVisible(w) != 0;
         let style = GetWindowLongW(w, GWL_STYLE) as u32 & !(WS_MINIMIZE | WS_MAXIMIZE);
@@ -671,7 +705,8 @@ impl Client {
             cbSize: size_of::<GUITHREADINFO>() as _,
             ..Default::default()
         };
-        if GetGUIThreadInfo(GetWindowThreadProcessId(w, null_mut()), &mut gui) != 0
+        if self.kind != Kind::Qq
+            && GetGUIThreadInfo(GetWindowThreadProcessId(w, null_mut()), &mut gui) != 0
             && IsChild(w, gui.hwndFocus) != 0
         {
             self.focus = gui.hwndFocus;
@@ -679,6 +714,47 @@ impl Client {
         if IsIconic(w) != 0 || IsZoomed(w) != 0 {
             ShowWindow(w, SW_RESTORE);
         }
+        // Chromium (QQ NT) 仅对顶层窗口处理 WM_ACTIVATE；接入加上 WS_CHILD 后再发会被忽略。
+        // 趁 QQ 仍是顶层窗口且宿主（或其弹窗）持有前台时，借助临时 AttachThreadInput + SetActiveWindow
+        // 同步完成一次真实顶层激活（此时 GetActiveWindow() == w），使 InputMethodWinTSF::OnFocus 恢复。
+        let prev_fg = if self.kind == Kind::Qq
+            && IsWindowVisible(host) != 0
+            && IsIconic(host) == 0
+            && IsWindowVisible(w) != 0
+        {
+            let tid = GetWindowThreadProcessId(w, null_mut());
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as _,
+                ..Default::default()
+            };
+            let already_active = GetGUIThreadInfo(tid, &mut info) != 0 && info.hwndActive == w;
+            let fg = GetForegroundWindow();
+            let active = GetActiveWindow();
+            let host_owns_fg = fg.is_null()
+                || fg == host
+                || GetWindow(fg, GW_OWNER) == host
+                || active == host;
+            if !already_active && host_owns_fg && fg != w {
+                let cur_tid = GetCurrentThreadId();
+                let attached = tid != 0 && tid != cur_tid && AttachThreadInput(cur_tid, tid, 1) != 0;
+                if attached || tid == cur_tid {
+                    SetActiveWindow(w);
+                    if GetFocus() != w {
+                        SetFocus(w);
+                    }
+                    if attached {
+                        AttachThreadInput(cur_tid, tid, 0);
+                    }
+                    Some(if !fg.is_null() { fg } else { active })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // 保留 WS_MAXIMIZEBOX（无 WS_CAPTION/WS_THICKFRAME 不会绘任何标题栏或边框），
         // 使微信 Qt 与 QQ Chromium 原生支持双击顶部标题栏触发最大化/还原联动。
         let child = (style
@@ -726,7 +802,23 @@ impl Client {
                 self.generation = next_generation();
                 self.failed = None;
                 self.embedded = Some(saved);
+                if let Some(fg) = prev_fg {
+                    if !fg.is_null() && IsWindow(fg) != 0 {
+                        SetForegroundWindow(fg);
+                        if fg == host || GetWindow(fg, GW_OWNER) == host {
+                            SetActiveWindow(fg);
+                        }
+                    }
+                }
                 return Ok(());
+            }
+        }
+        if let Some(fg) = prev_fg {
+            if !fg.is_null() && IsWindow(fg) != 0 {
+                SetForegroundWindow(fg);
+                if fg == host || GetWindow(fg, GW_OWNER) == host {
+                    SetActiveWindow(fg);
+                }
             }
         }
         saved.restore(w);
@@ -1082,6 +1174,11 @@ impl Client {
         } else {
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS
         };
+        let show_flag = if GetWindowLongW(e.pane, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
+            SWP_SHOWWINDOW
+        } else {
+            0
+        };
         SetWindowPos(
             e.pane,
             if active { HWND_TOP } else { HWND_BOTTOM },
@@ -1089,21 +1186,57 @@ impl Client {
             area.top,
             width,
             height,
-            z_flags,
+            z_flags | show_flag,
         );
         if !resizing {
             self.fit_child();
         }
-        if GetWindowLongW(e.pane, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
-            ShowWindow(e.pane, SW_SHOWNA);
+    }
+    pub unsafe fn focus_embedded(&self) -> bool {
+        let Some(e) = &self.embedded else {
+            return false;
+        };
+        if self.parked()
+            || !self.valid()
+            || IsHungAppWindow(self.hwnd) != 0
+            || IsWindowVisible(e.pane) == 0
+            || IsWindowVisible(self.hwnd) == 0
+        {
+            return false;
+        }
+        let cur = GetFocus();
+        if self.kind == Kind::Qq {
+            if cur == self.hwnd {
+                return true;
+            }
+            SetFocus(self.hwnd);
+            let after = GetFocus();
+            after == self.hwnd || (!after.is_null() && IsChild(self.hwnd, after) != 0)
+        } else {
+            if cur == self.hwnd || (!cur.is_null() && IsChild(self.hwnd, cur) != 0) {
+                return true;
+            }
+            let target = if IsChild(self.hwnd, self.focus) != 0 && IsWindowVisible(self.focus) != 0 {
+                self.focus
+            } else {
+                self.hwnd
+            };
+            SetFocus(target);
+            let after = GetFocus();
+            after == target
+                || after == self.hwnd
+                || (!after.is_null() && IsChild(self.hwnd, after) != 0)
         }
     }
     pub unsafe fn deactivate(&self) {
         if self.embedded.is_some() && self.valid() && IsHungAppWindow(self.hwnd) == 0 {
             // Win32 不会给 WS_CHILD 窗口发送 WM_ACTIVATE：异步通知微信主窗口失活，
             // 避免微信 Qt 误以为自身仍在活跃前台而吞掉新消息红点或停止闪烁原生托盘。
+            // QQ (Chromium) 带 WS_CHILD 后 IsTopLevelWindow 为 false，避免误发 WA_INACTIVE 干扰其激活态。
             PostMessageW(self.hwnd, WM_NCACTIVATE, 0, 0);
-            PostMessageW(self.hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
+            if self.kind != Kind::Qq {
+                PostMessageW(self.hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
+            }
         }
     }
     pub unsafe fn activate(&mut self) {
@@ -1118,17 +1251,22 @@ impl Client {
             SetForegroundWindow(self.hwnd);
             return;
         }
+        if IsHungAppWindow(self.hwnd) != 0 {
+            return;
+        }
         if IsWindowVisible(self.hwnd) == 0 {
             ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
-        let target = if IsChild(self.hwnd, self.focus) != 0 && IsWindowVisible(self.focus) != 0 {
-            self.focus
+        let focused = self.focus_embedded();
+        if self.kind == Kind::Qq {
+            // 切忌在 GetFocus() != qq 时发 WM_ACTIVATE(WA_ACTIVE)，否则可能触发 Chromium TSFBridge::client_ 死锁。
+            if focused {
+                PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
+            }
         } else {
-            self.hwnd
-        };
-        SetFocus(target);
-        PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
-        PostMessageW(self.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+            PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
+            PostMessageW(self.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+        }
     }
 }
 
