@@ -54,9 +54,31 @@ const UPDATE_DELAY_TIMER: usize = 13;
 const UPDATE_PERIOD_TIMER: usize = 14;
 const UPDATE_DELAY_MS: u32 = 30_000;
 const UPDATE_PERIOD_MS: u32 = 6 * 60 * 60 * 1000;
+const FIT_RETRY_MS: u32 = 120;
+const FIT_MAX_RETRIES: u8 = 10;
 const SWITCH_QUIET_MS: u64 = 750;
 const QQ_PARKED_SAMPLE_MS: u64 = 1350;
 static SHELL_MSG: AtomicU32 = AtomicU32::new(0);
+
+fn next_fit_retry(current: u8, max: u8, need_retry: bool) -> Option<u8> {
+    if !need_retry || current >= max {
+        None
+    } else {
+        Some(current + 1)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredWork {
+    SyncOnly,
+    Switch { activate: bool },
+}
+
+#[derive(Clone, Copy, Default)]
+struct SyncOutcome {
+    restored: bool,
+    deferred: bool,
+}
 
 fn should_skip_badge_sample(
     is_qq: bool,
@@ -213,6 +235,8 @@ struct App {
     last_pane_click: Option<(HWND, POINT, u64)>,
     last_pane_input: Option<Instant>,
     switch_quiet_until: Option<Instant>,
+    fit_retries: u8,
+    deferred_work: Option<DeferredWork>,
     resizing: bool,
     pending_reattach: Vec<updater::ReattachTarget>,
     update_tx: std::sync::mpsc::Sender<updater::WorkerEvent>,
@@ -306,6 +330,8 @@ impl App {
             last_pane_click: None,
             last_pane_input: None,
             switch_quiet_until: None,
+            fit_retries: 0,
+            deferred_work: None,
             resizing: false,
             pending_reattach: startup_args.reattach,
             update_tx,
@@ -1125,18 +1151,36 @@ impl App {
         self.layout_inner(true);
     }
 
-    unsafe fn sync_surfaces(&mut self) -> bool {
+    unsafe fn schedule_fit_retry(&mut self, reset: bool) {
+        let base = if reset { 0 } else { self.fit_retries };
+        if let Some(next) = next_fit_retry(base, FIT_MAX_RETRIES, true) {
+            self.fit_retries = next;
+            SetTimer(self.host, FIT_TIMER, FIT_RETRY_MS, None);
+        } else {
+            KillTimer(self.host, FIT_TIMER);
+        }
+    }
+
+    unsafe fn sync_surfaces(&mut self) -> SyncOutcome {
         let live = IsWindowVisible(self.host) != 0
             && IsIconic(self.host) == 0
             && self.current().is_some_and(|c| c.embedded.is_some());
-        let mut restored = false;
+        let mut outcome = SyncOutcome::default();
         let mut probe_parked = false;
         let area = ui::embed_area(self.host, self.settings.collapsed);
         let active_idx = self.active_index();
         for (i, c) in self.clients.iter_mut().enumerate() {
             if c.embedded.is_some() && c.valid() {
                 let was_parked = c.parked();
-                restored |= c.sync_surface(self.host, live, active_idx == Some(i), area);
+                match c.sync_surface(self.host, live, active_idx == Some(i), area) {
+                    client::SurfaceSync::Restored => outcome.restored = true,
+                    client::SurfaceSync::Deferred => {
+                        outcome.deferred = true;
+                        // PrintWindow 未排空时立即中止，避免对后续客户端重复等待超时。
+                        break;
+                    }
+                    client::SurfaceSync::Unchanged => {}
+                }
                 // 新接入的 QQ 会先在前台账号后面初始化，再进入独立容器。
                 // 容器就绪立即补采，不必等上一次空帧的重试时间。
                 if live && !was_parked && c.parked() && c.account_avatar.is_none()
@@ -1150,15 +1194,58 @@ impl App {
         if probe_parked {
             self.probe_accounts();
         }
-        restored
+        outcome
+    }
+
+    unsafe fn finish_deferred_work(&mut self, work: DeferredWork) {
+        if !self.layout_inner(matches!(work, DeferredWork::Switch { .. })) {
+            if matches!(work, DeferredWork::Switch { .. })
+                && self.deferred_work == Some(DeferredWork::SyncOnly)
+            {
+                self.deferred_work = Some(work);
+            }
+            return;
+        }
+        if let DeferredWork::Switch { activate: true } = work {
+            if let Some(i) = self.active_index() {
+                if self.clients[i].embedded.is_some()
+                    && !self.clients[i].parked()
+                    && IsWindowVisible(self.host) != 0
+                    && IsIconic(self.host) == 0
+                    && !self.modal_open
+                    && GetForegroundWindow() == self.host
+                {
+                    self.clients[i].activate();
+                    let c = &mut self.clients[i];
+                    if c.account.is_none()
+                        || (c.badge_mode == desktop::BadgeMode::Account && c.account_avatar.is_none())
+                    {
+                        c.avatar_probe_at = Some(Instant::now() + Duration::from_millis(100));
+                    }
+                }
+            }
+        }
     }
 
     unsafe fn layout_inner(&mut self, reorder: bool) -> bool {
-        let restored = !self.resizing && self.sync_surfaces();
-        let reorder = reorder || restored;
+        let sync = if self.resizing {
+            SyncOutcome::default()
+        } else {
+            self.sync_surfaces()
+        };
+        if sync.deferred {
+            self.deferred_work.get_or_insert(DeferredWork::SyncOnly);
+            self.sync_render();
+            self.schedule_fit_retry(false);
+            return false;
+        }
+        if self.deferred_work == Some(DeferredWork::SyncOnly) {
+            self.deferred_work = None;
+        }
+        let reorder = reorder || sync.restored;
         self.sync_render();
         if IsIconic(self.host) != 0 {
-            return restored;
+            return sync.restored;
         }
         let area = ui::embed_area(self.host, self.settings.collapsed);
         self.position_clients(area, reorder);
@@ -1177,10 +1264,10 @@ impl App {
         } else {
             InvalidateRect(self.host, null(), 0);
         }
-        restored
+        sync.restored
     }
 
-    unsafe fn position_clients(&self, area: RECT, reorder: bool) {
+    unsafe fn position_clients(&mut self, area: RECT, reorder: bool) {
         let visible = self.current().is_some_and(|c| c.embedded.is_some());
         let active_idx = self.active_index();
         if let Some(c) = self.current() {
@@ -1192,8 +1279,9 @@ impl App {
             }
         }
         if visible && !self.resizing {
-            SetTimer(self.host, FIT_TIMER, 120, None);
+            self.schedule_fit_retry(true);
         } else {
+            self.fit_retries = 0;
             KillTimer(self.host, FIT_TIMER);
         }
     }
@@ -1218,20 +1306,40 @@ impl App {
         if self.resizing || IsIconic(self.host) != 0 {
             return;
         }
-        for i in 0..self.clients.len() {
-            if self.clients[i].embedded.is_some() {
-                self.sync_client_control(i);
+        let mut need_retry = false;
+        if let Some(work) = self.deferred_work {
+            let pause = badge::pause_guard(Duration::ZERO);
+            if pause.is_drained() {
+                self.deferred_work = None;
+                self.finish_deferred_work(work);
+            } else {
+                need_retry = true;
             }
         }
-        if IsIconic(self.host) != 0 {
-            return;
-        }
-        for c in &self.clients {
-            if c.embedded.is_some() {
-                c.fit_child();
+        if self.deferred_work.is_none() {
+            for i in 0..self.clients.len() {
+                if self.clients[i].embedded.is_some() {
+                    self.sync_client_control(i);
+                }
             }
+            if IsIconic(self.host) != 0 {
+                return;
+            }
+            for c in &self.clients {
+                if c.embedded.is_some() && !c.fit_child() {
+                    need_retry = true;
+                }
+            }
+            self.probe_accounts();
+        } else {
+            need_retry = true;
         }
-        self.probe_accounts();
+        if need_retry {
+            self.schedule_fit_retry(false);
+        } else {
+            self.fit_retries = 0;
+            KillTimer(self.host, FIT_TIMER);
+        }
     }
 
     unsafe fn sync_client_control(&mut self, i: usize) {
@@ -1349,13 +1457,48 @@ impl App {
         }
         self.update_badges();
         let already_laid_out = same_account
+            && self.deferred_work.is_none()
             && self.clients[i]
                 .embedded
                 .as_ref()
                 .is_none_or(|e| IsWindowVisible(e.pane) != 0 && !self.clients[i].parked());
         if switching {
-            let _pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
-            self.sync_surfaces();
+            let pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
+            if !pause.is_drained() {
+                self.deferred_work = Some(DeferredWork::Switch { activate });
+                self.sync_render();
+                let area = ui::embed_area(self.host, self.settings.collapsed);
+                InvalidateRect(
+                    self.host,
+                    &RECT {
+                        left: 0,
+                        top: 0,
+                        right: area.left,
+                        bottom: area.bottom,
+                    },
+                    0,
+                );
+                self.schedule_fit_retry(true);
+                return;
+            }
+            self.deferred_work = None;
+            if self.sync_surfaces().deferred {
+                self.deferred_work = Some(DeferredWork::Switch { activate });
+                self.sync_render();
+                let area = ui::embed_area(self.host, self.settings.collapsed);
+                InvalidateRect(
+                    self.host,
+                    &RECT {
+                        left: 0,
+                        top: 0,
+                        right: area.left,
+                        bottom: area.bottom,
+                    },
+                    0,
+                );
+                self.schedule_fit_retry(true);
+                return;
+            }
             let area = ui::embed_area(self.host, self.settings.collapsed);
             self.position_clients(area, true);
             // 只重绘左侧悬浮栏区域，绝不闪右侧已嵌入客户端。
@@ -1370,7 +1513,27 @@ impl App {
                 0,
             );
         } else if !already_laid_out {
-            let _pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
+            let pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
+            if !pause.is_drained() {
+                self.deferred_work = Some(DeferredWork::Switch { activate });
+                self.sync_render();
+                if IsIconic(self.host) == 0 {
+                    let area = ui::embed_area(self.host, self.settings.collapsed);
+                    InvalidateRect(
+                        self.host,
+                        &RECT {
+                            left: 0,
+                            top: 0,
+                            right: area.left,
+                            bottom: area.bottom,
+                        },
+                        0,
+                    );
+                }
+                self.schedule_fit_retry(true);
+                return;
+            }
+            self.deferred_work = None;
             self.layout();
         }
         if activate && self.clients[i].embedded.is_some() {
@@ -1388,7 +1551,7 @@ impl App {
             {
                 c.avatar_probe_at = Some(Instant::now() + Duration::from_millis(100));
             }
-            SetTimer(self.host, FIT_TIMER, 120, None);
+            self.schedule_fit_retry(true);
         }
     }
 
@@ -1789,8 +1952,20 @@ impl App {
         if self.resizing || self.clients.is_empty() {
             return;
         }
-        if self.sync_surfaces() {
-            self.layout();
+        if let Some(work) = self.deferred_work {
+            let pause = badge::pause_guard(Duration::ZERO);
+            if pause.is_drained() {
+                self.deferred_work = None;
+                self.finish_deferred_work(work);
+            }
+        } else {
+            let sync = self.sync_surfaces();
+            if sync.deferred {
+                self.deferred_work.get_or_insert(DeferredWork::SyncOnly);
+                self.schedule_fit_retry(false);
+            } else if sync.restored {
+                self.layout();
+            }
         }
         for i in 0..self.clients.len() {
             self.sync_client_control(i);
@@ -1805,6 +1980,7 @@ impl App {
             if c.embedded.is_none() || !c.valid() {
                 continue;
             }
+            c.sync_pending_screen_pos();
             c.hide_qq_tab(&mut self.taskbar_badge, false);
             if let Some(n) = c.title_count() {
                 if c.set_count(n) {
@@ -4522,4 +4698,16 @@ fn badge_sample_quiet_period_and_qq_parked_throttle() {
         quiet,
         Some(after_quiet)
     ));
+}
+
+#[test]
+fn fit_retry_budget_stops_at_max() {
+    let mut retries = 0u8;
+    for expected in 1..=FIT_MAX_RETRIES {
+        let next = next_fit_retry(retries, FIT_MAX_RETRIES, true);
+        assert_eq!(next, Some(expected));
+        retries = next.unwrap();
+    }
+    assert_eq!(next_fit_retry(retries, FIT_MAX_RETRIES, true), None);
+    assert_eq!(next_fit_retry(0, FIT_MAX_RETRIES, false), None);
 }

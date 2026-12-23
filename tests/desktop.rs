@@ -13,7 +13,10 @@ use windows_sys::{
         Foundation::*,
         Graphics::Gdi::*,
         Storage::Xps::PrintWindow,
-        System::{LibraryLoader::*, StationsAndDesktops::*, Threading::*},
+        System::{
+            LibraryLoader::*, StationsAndDesktops::*, SystemInformation::GetTickCount64,
+            Threading::*,
+        },
         UI::{
             Accessibility::NotifyWinEvent, HiDpi::*, Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
@@ -41,6 +44,7 @@ const MOCK_NCHITTEST_COUNT: u32 = WM_APP + 13;
 const MOCK_CHROMIUM_MODE: u32 = WM_APP + 14;
 const MOCK_IME_DIAG: u32 = WM_APP + 15;
 const MOCK_CANCEL_COUNT: u32 = WM_APP + 16;
+const MOCK_DELAY_POS: u32 = WM_APP + 17;
 
 unsafe extern "system" fn mock_list_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     if m == WM_COMMAND {
@@ -242,6 +246,39 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 RemovePropW(w, w!("MOW_CANCEL_CNT"));
             }
             v
+        }
+        MOCK_DELAY_POS => {
+            if wp > 0 {
+                SetPropW(w, w!("MOW_DELAY_POS_MS"), wp as HANDLE);
+            } else {
+                RemovePropW(w, w!("MOW_DELAY_POS_MS"));
+            }
+            RemovePropW(w, w!("MOW_DELAY_UNTIL"));
+            0
+        }
+        WM_WINDOWPOSCHANGING => {
+            let delay_ms = GetPropW(w, w!("MOW_DELAY_POS_MS")) as u64;
+            if delay_ms > 0 && (GetWindowLongW(w, GWL_STYLE) as u32 & WS_CHILD) != 0 {
+                let wp_ptr = lp as *mut WINDOWPOS;
+                if !wp_ptr.is_null() && ((*wp_ptr).flags & SWP_NOSIZE) == 0 {
+                    let now = GetTickCount64();
+                    let until = GetPropW(w, w!("MOW_DELAY_UNTIL")) as u64;
+                    if until == 0 {
+                        SetPropW(
+                            w,
+                            w!("MOW_DELAY_UNTIL"),
+                            now.saturating_add(delay_ms) as HANDLE,
+                        );
+                        (*wp_ptr).flags |= SWP_NOSIZE | SWP_NOMOVE;
+                    } else if now < until {
+                        (*wp_ptr).flags |= SWP_NOSIZE | SWP_NOMOVE;
+                    } else {
+                        RemovePropW(w, w!("MOW_DELAY_POS_MS"));
+                        RemovePropW(w, w!("MOW_DELAY_UNTIL"));
+                    }
+                }
+            }
+            DefWindowProcW(w, m, wp, lp)
         }
         WM_MOVE => {
             let cnt = (GetPropW(w, w!("MOW_MOVE_CNT")) as usize).saturating_add(1);
@@ -4819,5 +4856,88 @@ fn issue1_3_stage1_defensive_lifecycle_and_focus() {
         fs::remove_file(qq).unwrap();
         let _ = fs::remove_file(exe.with_extension("json"));
         println!("PASS: stage1 defensive lifecycle (focus handoff, surface reuse, pane guards, parked focus filter, detach order/WM_CANCELMODE/WM_MOVE)");
+    });
+}
+
+#[test]
+fn delayed_async_fit_retries_and_emits_real_wm_move() {
+    test_desktop("delayed-fit", |exe, mock, label| unsafe {
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("host discovered mock wx", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 1
+        });
+        send(host, WM_COMMAND, 107, 0); // attach wx
+        wait_for("wx embedded", || in_host(host, wx));
+        let pane = GetParent(wx);
+        let client_size = |w: HWND| -> (i32, i32) {
+            let mut r = RECT::default();
+            GetClientRect(w, &mut r);
+            (r.right - r.left, r.bottom - r.top)
+        };
+        let client_origin = |w: HWND| -> (i32, i32) {
+            let mut pt = POINT { x: 0, y: 0 };
+            ClientToScreen(w, &mut pt);
+            (pt.x, pt.y)
+        };
+        let last_move = |w: HWND| -> (i32, i32) {
+            let lp = send(w, MOCK_MOVE_INFO, 0, 0) as isize;
+            (
+                (lp & 0xffff) as i16 as i32,
+                ((lp >> 16) & 0xffff) as i16 as i32,
+            )
+        };
+        wait_for("wx initial fit aligned", || {
+            client_size(wx) == client_size(pane)
+        });
+
+        // 模拟异步缩放延迟 280ms（明显超过单次 FIT_TIMER 120ms），验证有限重试最终对齐并补发真实 WM_MOVE。
+        let mut hr = RECT::default();
+        GetWindowRect(host, &mut hr);
+        send(wx, MOCK_MOVE_INFO, 3, 0);
+        send(wx, MOCK_DELAY_POS, 280, 0);
+        SetWindowPos(
+            host,
+            null_mut(),
+            hr.left,
+            hr.top,
+            hr.right - hr.left + 120,
+            hr.bottom - hr.top + 80,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        thread::sleep(Duration::from_millis(150));
+        assert_ne!(
+            client_size(wx),
+            client_size(pane),
+            "mock wx should still be mid-delay past the first 120ms FIT_TIMER"
+        );
+        assert_eq!(
+            send(wx, MOCK_MOVE_INFO, 1, 0),
+            0,
+            "should not emit stale WM_MOVE before delayed resize completes"
+        );
+        wait_for(
+            "delayed async fit retries and emits accurate WM_MOVE",
+            || {
+                client_size(wx) == client_size(pane)
+                    && send(wx, MOCK_MOVE_INFO, 1, 0) > 0
+                    && last_move(wx) == client_origin(wx)
+            },
+        );
+        let settled_moves = send(wx, MOCK_MOVE_INFO, 1, 0);
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(
+            send(wx, MOCK_MOVE_INFO, 1, 0),
+            settled_moves,
+            "FIT_TIMER should stop once aligned instead of spinning"
+        );
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(wx_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: delayed async fit retries past single FIT_TIMER, emits real WM_MOVE, and stops");
     });
 }

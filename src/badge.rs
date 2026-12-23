@@ -43,8 +43,45 @@ impl Drop for PrintWindowGuard<'_> {
 
 pub(crate) struct PauseGuard<'a> {
     gate: &'a PrintGate,
-    #[cfg(test)]
     drained: bool,
+}
+
+impl PauseGuard<'_> {
+    pub(crate) fn is_drained(&self) -> bool {
+        self.drained
+    }
+}
+
+thread_local! {
+    // 按 PrintGate 地址记录本线程重入深度，同线程嵌套 pause_guard 不重复等待超时。
+    static THREAD_PAUSE_DEPTHS: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn enter_thread_pause(gate_key: usize) -> bool {
+    THREAD_PAUSE_DEPTHS.with(|depths| {
+        let mut list = depths.borrow_mut();
+        if let Some((_, count)) = list.iter_mut().find(|(k, _)| *k == gate_key) {
+            *count += 1;
+            false
+        } else {
+            list.push((gate_key, 1));
+            true
+        }
+    })
+}
+
+fn leave_thread_pause(gate_key: usize) {
+    THREAD_PAUSE_DEPTHS.with(|depths| {
+        let mut list = depths.borrow_mut();
+        if let Some(pos) = list.iter().position(|(k, _)| *k == gate_key) {
+            if list[pos].1 <= 1 {
+                list.swap_remove(pos);
+            } else {
+                list[pos].1 -= 1;
+            }
+        }
+    });
 }
 
 impl Drop for PauseGuard<'_> {
@@ -54,6 +91,8 @@ impl Drop for PauseGuard<'_> {
         if let Some(flag) = self.gate.flag {
             flag.store(st.is_paused(), Ordering::Release);
         }
+        drop(st);
+        leave_thread_pause(self.gate as *const PrintGate as usize);
     }
 }
 
@@ -91,26 +130,25 @@ impl PrintGate {
     }
 
     fn pause_guard(&self, timeout: Duration) -> PauseGuard<'_> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.gate_lock();
         st.guard_depth += 1;
         if let Some(flag) = self.flag {
             flag.store(true, Ordering::Release);
         }
-        let drained = if st.in_flight == 0 {
-            true
+        let is_outer = enter_thread_pause(self as *const Self as usize);
+        let drained = if st.in_flight == 0 || !is_outer {
+            st.in_flight == 0
         } else {
             match self.idle.wait_timeout_while(st, timeout, |s| s.in_flight > 0) {
                 Ok((guard, _)) => guard.in_flight == 0,
                 Err(poisoned) => poisoned.into_inner().0.in_flight == 0,
             }
         };
-        #[cfg(not(test))]
-        let _ = drained;
-        PauseGuard {
-            gate: self,
-            #[cfg(test)]
-            drained,
-        }
+        PauseGuard { gate: self, drained }
+    }
+
+    fn gate_lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -1055,9 +1093,52 @@ fn print_gate_drains_in_flight_and_times_out_safely() {
     // 模拟卡住的 in_flight：有限超时返回且不死锁。
     let stuck = gate.try_enter().expect("stuck enter");
     let timeout_pause = gate.pause_guard(Duration::from_millis(40));
-    assert!(!timeout_pause.drained);
+    assert!(!timeout_pause.is_drained());
     assert!(gate.try_enter().is_none());
     drop(timeout_pause);
     drop(stuck);
     assert!(gate.try_enter().is_some());
+}
+
+#[test]
+fn nested_pause_guards_wait_once_and_report_drained() {
+    let gate = PrintGate::new();
+    let stuck = gate.try_enter().expect("in_flight enter");
+    let start = std::time::Instant::now();
+    let outer = gate.pause_guard(PAUSE_WAIT_TIMEOUT);
+    let inner1 = gate.pause_guard(PAUSE_WAIT_TIMEOUT);
+    let inner2 = gate.pause_guard(PAUSE_WAIT_TIMEOUT);
+    let elapsed = start.elapsed();
+    assert!(!outer.is_drained());
+    assert!(!inner1.is_drained());
+    assert!(!inner2.is_drained());
+    assert!(
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(600),
+        "nested pause_guards should wait only once (~300ms), got {elapsed:?}"
+    );
+    assert!(gate.try_enter().is_none());
+    drop(inner2);
+    assert!(gate.try_enter().is_none());
+    drop(inner1);
+    assert!(gate.try_enter().is_none());
+    drop(outer);
+
+    // 跨线程并发调用仍独立等待，不跳过阻塞保护。
+    let other_elapsed = std::thread::scope(|s| {
+        s.spawn(|| {
+            let t = std::time::Instant::now();
+            let other = gate.pause_guard(Duration::from_millis(120));
+            assert!(!other.is_drained());
+            t.elapsed()
+        })
+        .join()
+        .unwrap()
+    });
+    assert!(other_elapsed >= Duration::from_millis(90));
+
+    drop(stuck);
+    let t = std::time::Instant::now();
+    let ready = gate.pause_guard(PAUSE_WAIT_TIMEOUT);
+    assert!(ready.is_drained());
+    assert!(t.elapsed() < Duration::from_millis(100));
 }
