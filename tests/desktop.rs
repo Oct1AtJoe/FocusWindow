@@ -40,6 +40,7 @@ const MOCK_MOVE_INFO: u32 = WM_APP + 12;
 const MOCK_NCHITTEST_COUNT: u32 = WM_APP + 13;
 const MOCK_CHROMIUM_MODE: u32 = WM_APP + 14;
 const MOCK_IME_DIAG: u32 = WM_APP + 15;
+const MOCK_CANCEL_COUNT: u32 = WM_APP + 16;
 
 unsafe extern "system" fn mock_list_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     if m == WM_COMMAND {
@@ -230,6 +231,18 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             }
             _ => 0,
         },
+        WM_CANCELMODE => {
+            let cnt = (GetPropW(w, w!("MOW_CANCEL_CNT")) as usize).saturating_add(1);
+            SetPropW(w, w!("MOW_CANCEL_CNT"), cnt as HANDLE);
+            DefWindowProcW(w, m, wp, lp)
+        }
+        MOCK_CANCEL_COUNT => {
+            let v = GetPropW(w, w!("MOW_CANCEL_CNT")) as isize;
+            if wp != 0 {
+                RemovePropW(w, w!("MOW_CANCEL_CNT"));
+            }
+            v
+        }
         WM_MOVE => {
             let cnt = (GetPropW(w, w!("MOW_MOVE_CNT")) as usize).saturating_add(1);
             SetPropW(w, w!("MOW_MOVE_CNT"), cnt as HANDLE);
@@ -2102,7 +2115,7 @@ fn isolated_desktop() {
             wait_for("hardware dot clear", || pulse() == 0);
             click(0);
             wait_for("hardware window restored", || {
-                in_host(host, first) && IsWindow(surface) == 0
+                in_host(host, first) && IsWindow(surface) != 0 && IsWindowVisible(surface) == 0
             });
             ShowWindowAsync(host, SW_MINIMIZE);
             wait_for("minimized hardware isolation", || {
@@ -4641,5 +4654,170 @@ fn startup_auto_attach_toast_auto_hides_and_never_resurrects() {
         fs::remove_file(qq).unwrap();
         let _ = fs::remove_file(config);
         println!("PASS: startup auto-attach toast auto-hides (normal/maximized), never resurrects after minimize/restore, and recreates cleanly");
+    });
+}
+
+#[test]
+fn issue1_3_stage1_defensive_lifecycle_and_focus() {
+    test_desktop("issue1-3-stage1", |exe, mock, label| unsafe {
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        let qq_proc = spawn(&qq, "--exact mock_qq", label);
+        let mut q = null_mut();
+        let mut q_extra = null_mut();
+        wait_for("QQ ready for stage1 defensive test", || {
+            q = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            q_extra = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            !q.is_null() && !q_extra.is_null()
+        });
+        ShowWindowAsync(q_extra, SW_HIDE);
+        wait_for("extra QQ hidden", || IsWindowVisible(q_extra) == 0);
+        send(q, MOCK_CHROMIUM_MODE, 1, 0);
+
+        write_auto_attach_disabled(exe);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("host discovered wx and qq", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+        let qq_idx = if send(host, QUERY_STATE, 7, 0) == q as usize {
+            0
+        } else {
+            1
+        };
+        let wx_idx = 1 - qq_idx;
+
+        // 1) 仅接入 QQ；切离 QQ 到未嵌入微信页时，焦点必须先归还宿主，不得悬留在 QQ。
+        send(host, WM_APP + 4, qq_idx, 0);
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("QQ attached and focused", || {
+            GetAncestor(q, GA_ROOT) == host && in_host(host, q) && focus(q) == q
+        });
+        send(host, WM_APP + 4, wx_idx, 0);
+        wait_for("switching off QQ returns focus to host", || focus(host) == host);
+
+        // 2) 切回 QQ；焦点已位于 QQ 子窗（EDIT 42）时，pane WM_PARENTNOTIFY 不得反向 SetFocus(q) 抢焦。
+        send(host, WM_APP + 4, qq_idx, 0);
+        wait_for("QQ active again", || in_host(host, q) && focus(q) == q);
+        let edit = GetDlgItem(q, 42);
+        assert!(!edit.is_null());
+        let q_tid = GetWindowThreadProcessId(q, null_mut());
+        let cur_tid = GetCurrentThreadId();
+        let attached = AttachThreadInput(cur_tid, q_tid, 1) != 0;
+        SetFocus(edit);
+        if attached {
+            AttachThreadInput(cur_tid, q_tid, 0);
+        }
+        wait_for("focus moved to QQ child edit", || focus(q) == edit);
+        let pane = GetParent(q);
+        let dpi = GetDpiForWindow(pane).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let body_lp = (((px(180) as u16) as isize) << 16) | ((px(180) as u16) as isize);
+        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, body_lp);
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            focus(q),
+            edit,
+            "pane WM_PARENTNOTIFY must not yank focus back to QQ root when a child already has focus"
+        );
+
+        // 3) 模态弹窗打开期间，向 QQ pane 发 WM_PARENTNOTIFY 不得把焦点从弹窗抢走。
+        PostMessageW(host, WM_COMMAND, 104, 0);
+        let mut set_dlg = null_mut();
+        wait_for("settings dialog visible", || {
+            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
+        });
+        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, body_lp);
+        thread::sleep(Duration::from_millis(80));
+        let dlg_focus = focus(set_dlg);
+        assert!(
+            dlg_focus == set_dlg || (!dlg_focus.is_null() && IsChild(set_dlg, dlg_focus) != 0),
+            "pane WM_PARENTNOTIFY must not steal focus while modal dialog is open"
+        );
+        send(set_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("settings dialog closed", || IsWindow(set_dlg) == 0);
+
+        // 4) 启用 D3D 子窗并接入微信；验证 park -> unpark -> park 持久化复用同一 e.surface HWND。
+        assert_eq!(send(q, MOCK_SUB_RENDER, 4, 0), 0);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("wx attached", || GetAncestor(wx, GA_ROOT) == host);
+        send(host, WM_APP + 4, wx_idx, 0);
+        let mut surface1 = null_mut();
+        wait_for("QQ parked on surface1", || {
+            let root = GetAncestor(q, GA_ROOT);
+            if root != host && !root.is_null() {
+                surface1 = root;
+                true
+            } else {
+                false
+            }
+        });
+
+        // 5) parked 状态下向宿主转发 EVENT_OBJECT_FOCUS，不得把离屏 QQ 拉回前台抢切。
+        PostMessageW(host, WM_APP + 5, EVENT_OBJECT_FOCUS as usize, q as isize);
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            in_host(host, wx) && GetAncestor(q, GA_ROOT) == surface1,
+            "EVENT_OBJECT_FOCUS must ignore parked QQ"
+        );
+
+        // unpark：surface1 仅隐藏不销毁，且 QQ 收到真实屏幕坐标 WM_MOVE。
+        send(q, MOCK_MOVE_INFO, 3, 0);
+        send(host, WM_APP + 4, qq_idx, 0);
+        let client_origin = |w: HWND| -> (i32, i32) {
+            let mut pt = POINT { x: 0, y: 0 };
+            ClientToScreen(w, &mut pt);
+            (pt.x, pt.y)
+        };
+        let last_move = |w: HWND| -> (i32, i32) {
+            let lp = send(w, MOCK_MOVE_INFO, 0, 0) as isize;
+            (
+                (lp & 0xffff) as i16 as i32,
+                ((lp >> 16) & 0xffff) as i16 as i32,
+            )
+        };
+        wait_for("QQ unparked keeping surface1 hidden and receiving real WM_MOVE", || {
+            GetAncestor(q, GA_ROOT) == host
+                && in_host(host, q)
+                && IsWindow(surface1) != 0
+                && IsWindowVisible(surface1) == 0
+                && send(q, MOCK_MOVE_INFO, 1, 0) > 0
+                && last_move(q) == client_origin(q)
+        });
+        assert_eq!(send(q, MOCK_MOVE_INFO, 2, 0), 0);
+
+        // 再次 park：必须复用同一 surface1 HWND。
+        send(host, WM_APP + 4, wx_idx, 0);
+        wait_for("QQ re-parked on same surface1 HWND", || {
+            GetAncestor(q, GA_ROOT) == surface1 && IsWindowVisible(surface1) != 0
+        });
+
+        // 6) 切回 QQ 并弹出（detach）：先发 WM_CANCELMODE、恢复独立顶层与真实坐标 WM_MOVE，并最终销毁 surface1。
+        send(host, WM_APP + 4, qq_idx, 0);
+        wait_for("QQ unparked before detach", || GetAncestor(q, GA_ROOT) == host);
+        send(q, MOCK_CANCEL_COUNT, 1, 0);
+        send(q, MOCK_MOVE_INFO, 3, 0);
+        send(host, WM_COMMAND, 108, 0); // ui::POP
+        wait_for("QQ detached with WM_CANCELMODE, real WM_MOVE, and destroyed surface1", || {
+            GetParent(q).is_null()
+                && IsWindow(surface1) == 0
+                && IsWindowVisible(q) != 0
+                && (GetWindowLongW(q, GWL_STYLE) as u32 & WS_CHILD) == 0
+                && send(q, MOCK_CANCEL_COUNT, 0, 0) > 0
+                && send(q, MOCK_MOVE_INFO, 1, 0) > 0
+                && last_move(q) == client_origin(q)
+        });
+
+        send(q, MOCK_SUB_RENDER, 0, 0);
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(qq_proc);
+        drop(wx_proc);
+        fs::remove_file(qq).unwrap();
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: stage1 defensive lifecycle (focus handoff, surface reuse, pane guards, parked focus filter, detach order/WM_CANCELMODE/WM_MOVE)");
     });
 }

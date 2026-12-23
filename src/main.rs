@@ -54,7 +54,26 @@ const UPDATE_DELAY_TIMER: usize = 13;
 const UPDATE_PERIOD_TIMER: usize = 14;
 const UPDATE_DELAY_MS: u32 = 30_000;
 const UPDATE_PERIOD_MS: u32 = 6 * 60 * 60 * 1000;
+const SWITCH_QUIET_MS: u64 = 750;
+const QQ_PARKED_SAMPLE_MS: u64 = 1350;
 static SHELL_MSG: AtomicU32 = AtomicU32::new(0);
+
+fn should_skip_badge_sample(
+    is_qq: bool,
+    parked: bool,
+    now: Instant,
+    switch_quiet_until: Option<Instant>,
+    last_sample: Option<Instant>,
+) -> bool {
+    if switch_quiet_until.is_some_and(|until| now < until) {
+        return true;
+    }
+    is_qq
+        && parked
+        && last_sample.is_some_and(|last| {
+            now.saturating_duration_since(last) < Duration::from_millis(QQ_PARKED_SAMPLE_MS)
+        })
+}
 
 unsafe fn primary_mouse_down() -> bool {
     let btn = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
@@ -193,6 +212,7 @@ struct App {
     client_drag: Option<ClientDrag>,
     last_pane_click: Option<(HWND, POINT, u64)>,
     last_pane_input: Option<Instant>,
+    switch_quiet_until: Option<Instant>,
     resizing: bool,
     pending_reattach: Vec<updater::ReattachTarget>,
     update_tx: std::sync::mpsc::Sender<updater::WorkerEvent>,
@@ -285,6 +305,7 @@ impl App {
             client_drag: None,
             last_pane_click: None,
             last_pane_input: None,
+            switch_quiet_until: None,
             resizing: false,
             pending_reattach: startup_args.reattach,
             update_tx,
@@ -1291,6 +1312,14 @@ impl App {
         }
     }
 
+    unsafe fn deactivate_client_to_host(&self, old: &Client) {
+        let cur = GetFocus();
+        if !cur.is_null() && (cur == old.hwnd || IsChild(old.hwnd, cur) != 0) {
+            SetFocus(self.host);
+        }
+        old.deactivate();
+    }
+
     unsafe fn select(&mut self, i: usize, activate: bool) {
         if i >= self.clients.len() {
             return;
@@ -1307,8 +1336,10 @@ impl App {
         }
         if !same_account {
             if let Some(old) = prev_idx.and_then(|p| self.clients.get(p)) {
-                old.deactivate();
+                // 切离旧账号（含 QQ 即将 park 离屏）前先将焦点归还宿主，对齐最小化/托盘隐藏语义。
+                self.deactivate_client_to_host(old);
             }
+            self.switch_quiet_until = Some(Instant::now() + Duration::from_millis(SWITCH_QUIET_MS));
         }
         self.active_id = Some(target_id);
         self.focused_id = Some(target_id);
@@ -1323,6 +1354,7 @@ impl App {
                 .as_ref()
                 .is_none_or(|e| IsWindowVisible(e.pane) != 0 && !self.clients[i].parked());
         if switching {
+            let _pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
             self.sync_surfaces();
             let area = ui::embed_area(self.host, self.settings.collapsed);
             self.position_clients(area, true);
@@ -1338,6 +1370,7 @@ impl App {
                 0,
             );
         } else if !already_laid_out {
+            let _pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
             self.layout();
         }
         if activate && self.clients[i].embedded.is_some() {
@@ -1782,16 +1815,29 @@ impl App {
             if active_idx == Some(i) && host_live && !c.parked() && active_input_quiet {
                 continue;
             }
-            let Some(e) = &c.embedded else { continue };
+            let now = Instant::now();
+            let is_qq = c.kind == Kind::Qq;
+            let is_parked = c.parked();
+            let Some(e) = &mut c.embedded else { continue };
+            if should_skip_badge_sample(
+                is_qq,
+                is_parked,
+                now,
+                self.switch_quiet_until,
+                e.last_badge_sample,
+            ) {
+                continue;
+            }
             self.sampler.send(badge::Request {
                 kind: c.kind,
                 hwnd: c.hwnd as usize,
                 pid: c.pid,
                 pane: e.pane as usize,
                 generation: c.generation,
-                root: if c.parked() { e.surface } else { self.host } as usize,
-                allow_full: c.parked() || (active_idx == Some(i) && host_live),
+                root: if is_parked { e.surface } else { self.host } as usize,
+                allow_full: is_parked || (active_idx == Some(i) && host_live),
             });
+            e.last_badge_sample = Some(now);
         }
         if changed {
             self.update_badges();
@@ -1875,6 +1921,9 @@ impl App {
             return;
         }
         if event == EVENT_OBJECT_FOCUS {
+            if c.parked() {
+                return;
+            }
             // 宿主可见且未最小化时，丢弃已隐藏旧账号的滞后焦点事件，防止切到失败/独立页或切号后被旧窗口抢回。
             if IsWindowVisible(self.host) != 0
                 && IsIconic(self.host) == 0
@@ -2022,7 +2071,8 @@ impl App {
             start_host,
             last_host: start_host,
         });
-        badge::PAUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+        client::set_pane_client_drag(true);
+        badge::set_paused(true);
         SetCapture(self.host);
         SetTimer(self.host, CLIENT_DRAG_TIMER, 8, None);
     }
@@ -2035,7 +2085,8 @@ impl App {
         if GetCapture() == self.host {
             ReleaseCapture();
         }
-        badge::PAUSED.store(false, std::sync::atomic::Ordering::Relaxed);
+        client::set_pane_client_drag(false);
+        badge::set_paused(false);
         if let Some(c) = self.clients.iter().find(|c| c.hwnd == drag.hwnd) {
             c.fit_child();
         }
@@ -2296,8 +2347,10 @@ impl App {
             }
             if self.active_index() != Some(i) {
                 if let Some(old) = self.active_index().and_then(|p| self.clients.get(p)) {
-                    old.deactivate();
+                    self.deactivate_client_to_host(old);
                 }
+                self.switch_quiet_until =
+                    Some(Instant::now() + Duration::from_millis(SWITCH_QUIET_MS));
             }
             self.active_id = Some(self.clients[i].id);
             self.focused_id = Some(self.clients[i].id);
@@ -3152,7 +3205,7 @@ impl App {
             CLIENT_EVENT => self.client_event(wp as u32, lp as HWND),
             WM_ENTERSIZEMOVE => {
                 self.resizing = true;
-                badge::PAUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                badge::set_paused(true);
                 KillTimer(w, FIT_TIMER);
             }
             WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
@@ -3186,7 +3239,7 @@ impl App {
             }
             WM_EXITSIZEMOVE => {
                 self.resizing = false;
-                badge::PAUSED.store(false, std::sync::atomic::Ordering::Relaxed);
+                badge::set_paused(false);
                 self.save_window_rect();
                 self.layout_inner(false);
             }
@@ -3280,6 +3333,7 @@ unsafe fn run_pending_modal(host: HWND) {
         }
         let modal = app.pending_modal.take()?;
         app.modal_open = true;
+        client::set_pane_modal_open(true);
         let dark = app.dark;
         let theme = app.settings.theme;
         let unread_total = app.total_unread();
@@ -3756,6 +3810,7 @@ unsafe fn run_pending_modal(host: HWND) {
                         if let Ok(mut state) = cell.try_borrow_mut() {
                             if let Some(app) = state.as_mut() {
                                 app.modal_open = false;
+                                client::set_pane_modal_open(false);
                                 match act {
                                     1 => {
                                         if let Some(idx) = app.index_of(cid) {
@@ -3788,6 +3843,7 @@ unsafe fn run_pending_modal(host: HWND) {
         if let Ok(mut state) = cell.try_borrow_mut() {
             if let Some(app) = state.as_mut() {
                 app.modal_open = false;
+                client::set_pane_modal_open(false);
                 if app.pending_apply.is_some() {
                     app.apply_staged_update();
                 } else if do_exit {
@@ -4123,7 +4179,7 @@ unsafe extern "system" fn client_win_event(
                     || a.clients.iter().any(|c| {
                         c.embedded
                             .as_ref()
-                            .is_some_and(|e| !e.surface.is_null() && e.surface == root)
+                            .is_some_and(|e| e.parked && !e.surface.is_null() && e.surface == root)
                     })
             }) {
                 if matches!(
@@ -4419,4 +4475,51 @@ fn free_number_reuses_smallest_gap() {
     assert_eq!(next_free_number(&[make(1), make(2)]), 3);
     assert_eq!(next_free_number(&[make(1), make(3)]), 2);
     assert_eq!(next_free_number(&[make(2), make(3)]), 1);
+}
+
+#[test]
+fn badge_sample_quiet_period_and_qq_parked_throttle() {
+    let t0 = Instant::now();
+    let quiet = Some(t0 + Duration::from_millis(SWITCH_QUIET_MS));
+    // 切号冷静期内微信/QQ/前后台一律跳过 PrintWindow。
+    assert!(should_skip_badge_sample(false, false, t0, quiet, None));
+    assert!(should_skip_badge_sample(
+        true,
+        true,
+        t0 + Duration::from_millis(SWITCH_QUIET_MS - 1),
+        quiet,
+        None
+    ));
+    let after_quiet = t0 + Duration::from_millis(SWITCH_QUIET_MS);
+    assert!(!should_skip_badge_sample(false, false, after_quiet, quiet, None));
+    assert!(!should_skip_badge_sample(true, true, after_quiet, quiet, None));
+    // 后台 parked QQ 在 1350ms 周期内降频跳过，非 parked QQ 或 parked 微信不受此限制。
+    assert!(should_skip_badge_sample(
+        true,
+        true,
+        after_quiet + Duration::from_millis(QQ_PARKED_SAMPLE_MS - 1),
+        quiet,
+        Some(after_quiet)
+    ));
+    assert!(!should_skip_badge_sample(
+        true,
+        true,
+        after_quiet + Duration::from_millis(QQ_PARKED_SAMPLE_MS),
+        quiet,
+        Some(after_quiet)
+    ));
+    assert!(!should_skip_badge_sample(
+        true,
+        false,
+        after_quiet + Duration::from_millis(100),
+        quiet,
+        Some(after_quiet)
+    ));
+    assert!(!should_skip_badge_sample(
+        false,
+        true,
+        after_quiet + Duration::from_millis(100),
+        quiet,
+        Some(after_quiet)
+    ));
 }
