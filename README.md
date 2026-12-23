@@ -4,6 +4,8 @@ Windows 11 x64 微信与 QQ 窗口管理器（Orbit 灵动悬浮布局）。使�
 
 ![Focus Window 实机界面预览](assets/preview.png)
 
+![Focus Window 功能速览](assets/focus-window-features.png)
+
 ## 首次使用
 
 1. 先从其他窗口管理器弹出要接入的窗口。切换 Focus Window 版本时，请从托盘或设置中退出旧版，同时只能运行一个实例。
