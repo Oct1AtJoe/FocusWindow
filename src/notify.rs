@@ -1,6 +1,8 @@
 use super::*;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
 use windows_sys::Win32::System::Registry::{
@@ -12,9 +14,10 @@ use windows_sys::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIE
 pub const PULSE: usize = 3;
 pub const RESTORE: usize = 4;
 pub const TRAY_INPUT: usize = 5;
-pub const TRAY_FLASH: usize = 7;
 pub const PULSE_STATE: u32 = WM_APP + 7;
+pub const TRAY_FLASH_READY: u32 = WM_APP + 17;
 const INTERVAL: u32 = 450;
+const FLASH_POLL_INTERVAL: Duration = Duration::from_millis(220);
 
 // 创建 32bpp 带 1px alpha=1（0.39% 肉眼全透明）的现代透明图标，确保 Windows 11 托盘整体闪灭。
 unsafe fn blank_icon(base: HICON) -> HICON {
@@ -580,8 +583,24 @@ unsafe fn tray_ids() -> (Vec<GUID>, Vec<u32>) {
     (out, qq)
 }
 
+#[derive(Clone, Copy)]
+struct TrayClient {
+    number: usize,
+    kind: Kind,
+    hwnd: usize,
+    pid: u32,
+    embedded: bool,
+}
+
+impl TrayClient {
+    unsafe fn alive(self) -> bool {
+        let mut pid = 0;
+        GetWindowThreadProcessId(self.hwnd as HWND, &mut pid) != 0 && pid == self.pid
+    }
+}
+
 // QQ 的图标属于 Electron 托盘窗口。线程或图标不唯一时只依赖窗口自己的角标。
-unsafe fn qq_tray_rect(c: &Client, clients: &[Client], uids: &[u32]) -> Option<RECT> {
+unsafe fn qq_tray_rect_snap(c: TrayClient, clients: &[TrayClient], uids: &[u32]) -> Option<RECT> {
     unsafe extern "system" fn visit(w: HWND, data: LPARAM) -> i32 {
         if class(w) == "Electron_NotifyIconHostWindow" {
             (*(data as *mut Vec<HWND>)).push(w);
@@ -589,12 +608,22 @@ unsafe fn qq_tray_rect(c: &Client, clients: &[Client], uids: &[u32]) -> Option<R
         1
     }
     let mut owners: Vec<HWND> = Vec::new();
-    let thread = GetWindowThreadProcessId(c.hwnd, null_mut());
+    let thread = GetWindowThreadProcessId(c.hwnd as HWND, null_mut());
+    if thread == 0 {
+        return None;
+    }
     EnumThreadWindows(thread, Some(visit), &mut owners as *mut _ as _);
     let [owner] = owners.as_slice() else {
         return None;
     };
-    if clients[tray_owner(clients, *owner)?].number != c.number {
+    let owner_thread = GetWindowThreadProcessId(*owner, null_mut());
+    let mut matches = clients.iter().filter(|other| {
+        other.kind == Kind::Qq
+            && GetWindowThreadProcessId(other.hwnd as HWND, null_mut()) == owner_thread
+            && other.alive()
+    });
+    let first = matches.next()?;
+    if !first.embedded || matches.next().is_some() || first.number != c.number {
         return None;
     }
     let mut found = None;
@@ -696,14 +725,14 @@ fn same_rect(a: RECT, b: RECT) -> bool {
 }
 
 // 统一解析所有已嵌入微信的可见托盘矩形：先精确绑定 uID 图标，再按活 IconGuid 补齐多开微信。
-unsafe fn wechat_tray_rects(clients: &[Client], guids: &[GUID]) -> Vec<(usize, RECT)> {
+unsafe fn wechat_tray_rects_snap(clients: &[TrayClient], guids: &[GUID]) -> Vec<(usize, RECT)> {
     let mut assigned = Vec::new();
     let mut unmatched = Vec::new();
-    for c in clients
+    for &c in clients
         .iter()
-        .filter(|c| c.kind == Kind::WeChat && c.embedded.is_some() && c.valid())
+        .filter(|c| c.kind == Kind::WeChat && c.embedded && c.alive())
     {
-        if let Some(rect) = tray_rect_for_window(c.hwnd) {
+        if let Some(rect) = tray_rect_for_window(c.hwnd as HWND) {
             assigned.push((c.number, rect));
         } else {
             unmatched.push(c.number);
@@ -933,93 +962,241 @@ impl FlashState {
 }
 
 #[derive(Default)]
-pub struct TrayFlash {
+struct TrayFlashShared {
+    clients: Vec<TrayClient>,
     states: Vec<FlashState>,
-    guids: Vec<GUID>,
-    qq_uids: Vec<u32>,
-    guids_at: Option<Instant>,
+    rects: Vec<(usize, RECT)>,
+    updates: Vec<(usize, bool)>,
+    refresh_ids: bool,
+    stop: bool,
+}
+
+pub struct TrayFlash {
+    shared: Arc<(Mutex<TrayFlashShared>, Condvar)>,
+}
+
+impl Default for TrayFlash {
+    fn default() -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(TrayFlashShared::default()), Condvar::new())),
+        }
+    }
+}
+
+impl Drop for TrayFlash {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.stop = true;
+            cvar.notify_one();
+        }
+    }
 }
 
 impl TrayFlash {
+    pub fn start(host: HWND) -> Self {
+        let owner = host as usize;
+        let shared = Arc::new((Mutex::new(TrayFlashShared::default()), Condvar::new()));
+        let bg = Arc::clone(&shared);
+        std::thread::spawn(move || unsafe {
+            let mut guids: Vec<GUID> = Vec::new();
+            let mut qq_uids: Vec<u32> = Vec::new();
+            let mut guids_at: Option<Instant> = None;
+            let (lock, cvar) = &*bg;
+            loop {
+                let (clients, need_refresh) = {
+                    let Ok(mut st) = lock.lock() else {
+                        break;
+                    };
+                    while !st.stop && !st.clients.iter().any(|c| c.embedded) {
+                        st = match cvar.wait(st) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if st.stop {
+                        break;
+                    }
+                    let refresh = std::mem::take(&mut st.refresh_ids);
+                    (st.clients.clone(), refresh)
+                };
+
+                if !badge::PAUSED.load(Ordering::Relaxed) {
+                    if need_refresh
+                        || guids_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                    {
+                        (guids, qq_uids) = tray_ids();
+                        guids_at = Some(Instant::now());
+                    }
+                    let mut rects = wechat_tray_rects_snap(&clients, &guids);
+                    for &c in clients
+                        .iter()
+                        .filter(|c| c.kind == Kind::Qq && c.embedded && c.alive())
+                    {
+                        if let Some(r) = qq_tray_rect_snap(c, &clients, &qq_uids) {
+                            rects.push((c.number, r));
+                        }
+                    }
+
+                    let mut cursor = POINT::default();
+                    let has_cursor = GetCursorPos(&mut cursor) != 0;
+                    let mut samples = Vec::with_capacity(rects.len());
+                    for &(number, rect) in &rects {
+                        // 鼠标停在图标上时系统提示或悬停底色可能遮挡，跳过本帧采样避免误判。
+                        if has_cursor && PtInRect(&rect, cursor) != 0 {
+                            continue;
+                        }
+                        let Some(c) = clients.iter().find(|c| c.number == number) else {
+                            continue;
+                        };
+                        if let Some(ink) = tray_pixels(rect, c.kind) {
+                            samples.push((number, ink));
+                        }
+                    }
+
+                    let now = Instant::now();
+                    let notify = {
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
+                        let st = &mut *guard;
+                        if st.stop {
+                            break;
+                        }
+                        st.states.retain(|s| {
+                            st.clients.iter().any(|c| c.number == s.number && c.embedded)
+                        });
+                        let mut new_updates = Vec::new();
+                        for &c in clients
+                            .iter()
+                            .filter(|c| c.kind == Kind::Qq && c.embedded)
+                        {
+                            if !rects.iter().any(|&(number, _)| number == c.number) {
+                                if let Some(pos) =
+                                    st.states.iter().position(|s| s.number == c.number)
+                                {
+                                    let was = st.states.remove(pos).flashing;
+                                    if was {
+                                        new_updates.push((c.number, false));
+                                    }
+                                }
+                            }
+                        }
+                        for (number, ink) in samples {
+                            if !st
+                                .clients
+                                .iter()
+                                .any(|c| c.number == number && c.embedded)
+                            {
+                                continue;
+                            }
+                            let entry = if let Some(pos) =
+                                st.states.iter().position(|s| s.number == number)
+                            {
+                                &mut st.states[pos]
+                            } else {
+                                st.states.push(FlashState {
+                                    number,
+                                    ..Default::default()
+                                });
+                                st.states.last_mut().unwrap()
+                            };
+                            if let Some(active) = entry.feed(ink, now) {
+                                new_updates.push((number, active));
+                            }
+                        }
+                        st.rects = rects;
+                        let had = !new_updates.is_empty();
+                        if had {
+                            st.updates.extend(new_updates);
+                        }
+                        had
+                    };
+                    if notify {
+                        PostMessageW(owner as HWND, TRAY_FLASH_READY, 0, 0);
+                    }
+                }
+
+                let Ok(st) = lock.lock() else {
+                    break;
+                };
+                if st.stop {
+                    break;
+                }
+                if st.refresh_ids {
+                    continue;
+                }
+                let _ = cvar.wait_timeout(st, FLASH_POLL_INTERVAL);
+            }
+        });
+        Self { shared }
+    }
+
     pub fn acknowledge(&mut self, number: usize) {
         let now = Instant::now();
-        if let Some(entry) = self.states.iter_mut().find(|s| s.number == number) {
-            entry.acknowledge(now);
+        if let Ok(mut st) = self.shared.0.lock() {
+            if let Some(entry) = st.states.iter_mut().find(|s| s.number == number) {
+                entry.acknowledge(now);
+            }
+            st.updates.retain(|&(n, _)| n != number);
         }
     }
+
     pub fn forget(&mut self, number: usize) {
-        self.states.retain(|s| s.number != number);
-    }
-    pub unsafe fn refresh_ids(&mut self) {
-        (self.guids, self.qq_uids) = tray_ids();
-        self.guids_at = Some(Instant::now());
-    }
-    // 闪烁检测和原生点击共用图标归属，避免把同线程 QQ 误配到某个账号。
-    unsafe fn rects(&mut self, clients: &[Client]) -> Vec<(usize, RECT)> {
-        if self
-            .guids_at
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
-        {
-            self.refresh_ids();
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.states.retain(|s| s.number != number);
+            st.rects.retain(|&(n, _)| n != number);
+            st.updates.retain(|&(n, _)| n != number);
         }
-        let mut rects = wechat_tray_rects(clients, &self.guids);
-        for c in clients
+    }
+
+    pub fn refresh_ids(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.refresh_ids = true;
+            cvar.notify_one();
+        }
+    }
+
+    pub fn sync_clients(&mut self, clients: &[Client]) {
+        let snap: Vec<TrayClient> = clients
             .iter()
-            .filter(|c| c.kind == Kind::Qq && c.embedded.is_some() && c.valid())
-        {
-            if let Some(r) = qq_tray_rect(c, clients, &self.qq_uids) {
-                rects.push((c.number, r));
-            }
-        }
-        rects
-    }
-    pub unsafe fn poll(&mut self, clients: &[Client]) -> Vec<(usize, bool)> {
-        let now = Instant::now();
-        self.states.retain(|s| {
-            clients
-                .iter()
-                .any(|c| c.number == s.number && c.embedded.is_some())
-        });
-        let rects = self.rects(clients);
-        let mut updates = Vec::new();
-        for c in clients
-            .iter()
-            .filter(|c| c.kind == Kind::Qq && c.embedded.is_some() && c.valid())
-        {
-            if !rects.iter().any(|&(number, _)| number == c.number) {
-                self.states.retain(|s| s.number != c.number);
-                if c.tray_flash {
-                    updates.push((c.number, false));
-                }
-            }
-        }
-        let mut cursor = POINT::default();
-        let has_cursor = GetCursorPos(&mut cursor) != 0;
-        for (number, rect) in rects {
-            // 鼠标停在图标上时系统提示或悬停底色可能遮挡，跳过本帧采样避免误判。
-            if has_cursor && PtInRect(&rect, cursor) != 0 {
-                continue;
-            }
-            let Some(c) = clients.iter().find(|c| c.number == number) else {
-                continue;
-            };
-            let Some(ink) = tray_pixels(rect, c.kind) else {
-                continue;
-            };
-            let entry = if let Some(pos) = self.states.iter().position(|s| s.number == number) {
-                &mut self.states[pos]
+            .map(|c| TrayClient {
+                number: c.number,
+                kind: c.kind,
+                hwnd: c.hwnd as usize,
+                pid: c.pid,
+                embedded: c.embedded.is_some(),
+            })
+            .collect();
+        let has_embedded = snap.iter().any(|c| c.embedded);
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.clients = snap;
+            if !has_embedded {
+                st.states.clear();
+                st.rects.clear();
+                st.updates.clear();
             } else {
-                self.states.push(FlashState {
-                    number,
-                    ..Default::default()
-                });
-                self.states.last_mut().unwrap()
-            };
-            if let Some(active) = entry.feed(ink, now) {
-                updates.push((number, active));
+                cvar.notify_one();
             }
         }
-        updates
+    }
+
+    pub fn take_updates(&mut self) -> Vec<(usize, bool)> {
+        if let Ok(mut st) = self.shared.0.lock() {
+            std::mem::take(&mut st.updates)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn cached_rects(&self) -> Vec<(usize, RECT)> {
+        if let Ok(st) = self.shared.0.lock() {
+            st.rects.clone()
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -1034,8 +1211,8 @@ impl NativeClick {
             self.target = None;
         }
     }
-    // 不拦截原生点击。只有指针位于系统托盘时检查主鼠标键。
-    pub unsafe fn poll(&mut self, clients: &[Client], tray: &mut TrayFlash) -> Option<usize> {
+    // 不拦截原生点击。只有指针位于系统托盘时检查主鼠标键，直接查后台线程维护的矩形快照，绝不在 UI 线程阻塞。
+    pub unsafe fn poll(&mut self, clients: &[Client], tray: &TrayFlash) -> Option<usize> {
         let mut point = POINT::default();
         if GetCursorPos(&mut point) == 0 {
             return None;
@@ -1067,7 +1244,7 @@ impl NativeClick {
         if down {
             self.target = None;
             let mut found = None;
-            for (number, rect) in tray.rects(clients) {
+            for (number, rect) in tray.cached_rects() {
                 if PtInRect(&rect, point) != 0 && !is_overflow_button(rect) {
                     if found.is_some() {
                         return None;

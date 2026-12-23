@@ -11,7 +11,29 @@ use std::sync::Arc;
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+static FOCUS_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 static PANE_DARK: AtomicBool = AtomicBool::new(false);
+
+pub fn cancel_focus_unread() -> u64 {
+    FOCUS_CANCEL_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn focus_gen_active(expected: u64) -> bool {
+    FOCUS_CANCEL_GEN.load(Ordering::SeqCst) == expected
+}
+
+fn sleep_until_cancel(total_ms: u64, cancel_gen: u64) -> bool {
+    let mut left = total_ms;
+    while left > 0 {
+        if !focus_gen_active(cancel_gen) {
+            return false;
+        }
+        let step = left.min(20);
+        std::thread::sleep(Duration::from_millis(step));
+        left -= step;
+    }
+    focus_gen_active(cancel_gen)
+}
 
 pub fn set_pane_theme(dark: bool) {
     PANE_DARK.store(dark, Ordering::Relaxed);
@@ -48,10 +70,18 @@ unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             EndPaint(w, &ps);
             return 0;
         }
-        WM_PARENTNOTIFY if (wp & 0xffff) == WM_LBUTTONDOWN as usize => {
-            let parent = GetParent(w);
-            if !parent.is_null() {
-                PostMessageW(parent, PANE_CLICK, w as usize, lp);
+        WM_PARENTNOTIFY => {
+            let ev = (wp & 0xffff) as u32;
+            if matches!(ev, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+                let parent = GetParent(w);
+                if !parent.is_null() {
+                    let msg = if ev == WM_LBUTTONDOWN {
+                        PANE_CLICK
+                    } else {
+                        PANE_INPUT
+                    };
+                    PostMessageW(parent, msg, w as usize, lp);
+                }
             }
             DefWindowProcW(w, m, wp, lp)
         }
@@ -87,6 +117,7 @@ use windows_sys::Win32::System::Threading::*;
 pub const ACCOUNT_READY: u32 = WM_APP + 9;
 pub const NEXT_UNREAD_MISS: u32 = WM_APP + 15;
 pub const PANE_CLICK: u32 = WM_APP + 16;
+pub const PANE_INPUT: u32 = WM_APP + 18;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -179,10 +210,50 @@ fn parse_title(kind: Kind, s: &str) -> Option<u32> {
     None
 }
 
+// 直接从内核读取窗口标题缓冲（绝不跨进程发 WM_GETTEXT），不可用时再走带超时的非阻塞回退。
+unsafe fn read_window_text_nonblocking(w: HWND, buf: &mut [u16]) -> usize {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    type InternalGetWindowTextFn = unsafe extern "system" fn(HWND, *mut u16, i32) -> i32;
+    static INTERNAL_GET_TEXT: std::sync::OnceLock<Option<InternalGetWindowTextFn>> =
+        std::sync::OnceLock::new();
+    let func = *INTERNAL_GET_TEXT.get_or_init(|| {
+        let module = GetModuleHandleW(w!("user32.dll"));
+        if module.is_null() {
+            return None;
+        }
+        GetProcAddress(module, b"InternalGetWindowText\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, InternalGetWindowTextFn>(p))
+    });
+    if let Some(f) = func {
+        SetLastError(0);
+        let len = f(w, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            return (len as usize).min(buf.len());
+        }
+        if GetLastError() == 0 {
+            return 0;
+        }
+    }
+    let mut copied = 0usize;
+    if SendMessageTimeoutW(
+        w,
+        WM_GETTEXT,
+        buf.len(),
+        buf.as_mut_ptr() as isize,
+        SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG,
+        15,
+        &mut copied,
+    ) != 0
+    {
+        return copied.min(buf.len());
+    }
+    0
+}
+
 unsafe fn window_count(kind: Kind, w: HWND) -> Option<u32> {
-    let mut buf = [0; 96];
-    let len = GetWindowTextW(w, buf.as_mut_ptr(), buf.len() as i32);
-    parse_title(kind, &String::from_utf16_lossy(&buf[..len as usize]))
+    let mut buf = [0u16; 96];
+    let len = read_window_text_nonblocking(w, &mut buf);
+    parse_title(kind, &String::from_utf16_lossy(&buf[..len]))
 }
 
 #[test]
@@ -1094,6 +1165,7 @@ pub enum UiaRequest {
         hwnd: usize,
         pid: u32,
         generation: u64,
+        cancel_gen: u64,
         kind: Kind,
         pane: usize,
         after_current: bool,
@@ -1642,8 +1714,16 @@ unsafe fn find_by_str_prop(
 }
 
 // 向目标窗口异步投递客户区坐标点击（不移动用户物理鼠标指针），解决微信 4.x Qt UIA Invoke/Select 为空实现的问题。
-unsafe fn post_client_click(target: HWND, br: windows::Win32::Foundation::RECT) -> bool {
-    if br.right <= br.left || br.bottom <= br.top || IsWindow(target) == 0 {
+unsafe fn post_client_click(
+    target: HWND,
+    br: windows::Win32::Foundation::RECT,
+    cancel_gen: u64,
+) -> bool {
+    if !focus_gen_active(cancel_gen)
+        || br.right <= br.left
+        || br.bottom <= br.top
+        || IsWindow(target) == 0
+    {
         return false;
     }
     let mut pt = POINT {
@@ -1674,12 +1754,16 @@ unsafe fn activate_uia_element(
     hwnd: HWND,
     kind: Kind,
     el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    cancel_gen: u64,
 ) -> bool {
     use windows::Win32::UI::Accessibility::{
         IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
         IUIAutomationSelectionItemPattern, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
         UIA_SelectionItemPatternId,
     };
+    if !focus_gen_active(cancel_gen) {
+        return false;
+    }
     let sel = el
         .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         .ok();
@@ -1691,6 +1775,9 @@ unsafe fn activate_uia_element(
     if is_selected() {
         return true;
     }
+    if !focus_gen_active(cancel_gen) {
+        return false;
+    }
     let invoked = el
         .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
         .ok()
@@ -1699,19 +1786,26 @@ unsafe fn activate_uia_element(
         if kind == Kind::WeChat {
             // 真实微信 4.x Qt 的 Invoke/Select 对外返回 S_OK 但不切换会话，校验未选中则改走客户区坐标点击。
             if sel.is_some() {
-                std::thread::sleep(Duration::from_millis(45));
+                if !sleep_until_cancel(45, cancel_gen) {
+                    return false;
+                }
                 if is_selected() {
                     return true;
                 }
                 if let Some(ref p) = sel {
+                    if !focus_gen_active(cancel_gen) {
+                        return false;
+                    }
                     let _ = p.Select();
-                    std::thread::sleep(Duration::from_millis(45));
+                    if !sleep_until_cancel(45, cancel_gen) {
+                        return false;
+                    }
                     if is_selected() {
                         return true;
                     }
                 }
                 if let Ok(br) = el.CurrentBoundingRectangle() {
-                    if post_client_click(hwnd, br) {
+                    if post_client_click(hwnd, br, cancel_gen) {
                         return true;
                     }
                 }
@@ -1721,12 +1815,20 @@ unsafe fn activate_uia_element(
         return true;
     }
     if let Some(ref p) = sel {
+        if !focus_gen_active(cancel_gen) {
+            return false;
+        }
         if p.Select().is_ok() {
-            std::thread::sleep(Duration::from_millis(45));
+            if !sleep_until_cancel(45, cancel_gen) {
+                return false;
+            }
             if is_selected() {
                 return true;
             }
         }
+    }
+    if !focus_gen_active(cancel_gen) {
+        return false;
     }
     if let Ok(br) = el.CurrentBoundingRectangle() {
         let click_target = if kind == Kind::Qq {
@@ -1739,9 +1841,12 @@ unsafe fn activate_uia_element(
         } else {
             hwnd
         };
-        if post_client_click(click_target, br) {
+        if post_client_click(click_target, br, cancel_gen) {
             return true;
         }
+    }
+    if !focus_gen_active(cancel_gen) {
+        return false;
     }
     el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
         .ok()
@@ -1815,16 +1920,23 @@ unsafe fn ensure_wechat_session_list(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
     root: &windows::Win32::UI::Accessibility::IUIAutomationElement,
     hwnd: HWND,
+    cancel_gen: u64,
 ) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
     use windows::Win32::System::Variant::VariantClear;
     use windows::Win32::UI::Accessibility::{
         TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId,
     };
+    if !focus_gen_active(cancel_gen) {
+        return None;
+    }
     let has_valid_rect = |el: &windows::Win32::UI::Accessibility::IUIAutomationElement| {
         el.CurrentBoundingRectangle()
             .is_ok_and(|r| r.right > r.left && r.bottom > r.top)
     };
     let find_list = || {
+        if !focus_gen_active(cancel_gen) {
+            return None;
+        }
         if let Some(list) =
             find_by_str_prop(uia, root, UIA_AutomationIdPropertyId, "session_list")
                 .filter(&has_valid_rect)
@@ -1840,6 +1952,9 @@ unsafe fn ensure_wechat_session_list(
             .and_then(|c| root.FindAll(TreeScope_Descendants, &c).ok())?;
         let len = all.Length().unwrap_or(0).min(8);
         for idx in 0..len {
+            if !focus_gen_active(cancel_gen) {
+                return None;
+            }
             let Ok(table) = all.GetElement(idx) else {
                 continue;
             };
@@ -1852,6 +1967,9 @@ unsafe fn ensure_wechat_session_list(
     if let Some(list) = find_list() {
         return Some(list);
     }
+    if !focus_gen_active(cancel_gen) {
+        return None;
+    }
     // 当前可能停在发现/通讯录/收藏等非消息页，先点左侧「微信/聊天」导航项切回会话列表。
     let mut wr = RECT::default();
     if GetWindowRect(hwnd, &mut wr) == 0 {
@@ -1863,12 +1981,17 @@ unsafe fn ensure_wechat_session_list(
     let _ = VariantClear(&mut val);
     let click_and_wait = |btn: &windows::Win32::UI::Accessibility::IUIAutomationElement,
                           br: windows::Win32::Foundation::RECT| {
-        if !post_client_click(hwnd, br) {
-            activate_uia_element(hwnd, Kind::WeChat, btn);
+        if !focus_gen_active(cancel_gen) {
+            return None;
+        }
+        if !post_client_click(hwnd, br, cancel_gen) {
+            activate_uia_element(hwnd, Kind::WeChat, btn, cancel_gen);
         }
         // 热态切页约 80ms，从离屏恢复略慢；按 40ms 步进轮询至多 320ms 等待 session_list 就绪。
         for _ in 0..8 {
-            std::thread::sleep(Duration::from_millis(40));
+            if !sleep_until_cancel(40, cancel_gen) {
+                return None;
+            }
             if let Some(list) = find_list() {
                 return Some(list);
             }
@@ -1884,6 +2007,9 @@ unsafe fn ensure_wechat_session_list(
         let mut fallback = None;
         let mut best_y = i32::MAX;
         for idx in 0..len {
+            if !focus_gen_active(cancel_gen) {
+                return None;
+            }
             let Ok(btn) = all.GetElement(idx) else {
                 continue;
             };
@@ -1925,11 +2051,15 @@ unsafe fn focus_wechat_unread(
     after_current: bool,
     last_pos: Option<usize>,
     templates: &mut Option<badge::Templates>,
+    cancel_gen: u64,
 ) -> Option<usize> {
+    if !focus_gen_active(cancel_gen) {
+        return None;
+    }
     let Ok(root) = uia.ElementFromHandle(windows::Win32::Foundation::HWND(hwnd)) else {
         return None;
     };
-    let Some(list) = ensure_wechat_session_list(uia, &root, hwnd) else {
+    let Some(list) = ensure_wechat_session_list(uia, &root, hwnd, cancel_gen) else {
         return None;
     };
     let Ok(list_rect) = list.CurrentBoundingRectangle() else {
@@ -1941,6 +2071,9 @@ unsafe fn focus_wechat_unread(
     let mut items = Vec::new();
     let mut cur = walker.GetFirstChildElement(&list).ok();
     while let Some(el) = cur {
+        if !focus_gen_active(cancel_gen) {
+            return None;
+        }
         if items.len() >= 40 {
             break;
         }
@@ -1972,11 +2105,14 @@ unsafe fn focus_wechat_unread(
     let mut fallback_pos = Vec::new();
     let mut fallback_rects = Vec::new();
     for (pos, (_, br, el)) in items.into_iter().enumerate().skip(start_pos) {
+        if !focus_gen_active(cancel_gen) {
+            return None;
+        }
         let name = el.CurrentName().map(|s| s.to_string()).unwrap_or_default();
         match wechat_cell_status(&name) {
             WeChatCellStatus::Muted => continue,
             WeChatCellStatus::NormalUnread => {
-                return activate_uia_element(hwnd, Kind::WeChat, &el).then_some(pos);
+                return activate_uia_element(hwnd, Kind::WeChat, &el, cancel_gen).then_some(pos);
             }
             WeChatCellStatus::NormalRead => {
                 let mut tl = POINT {
@@ -1995,12 +2131,16 @@ unsafe fn focus_wechat_unread(
             }
         }
     }
-    if fallback_rects.is_empty() {
+    if fallback_rects.is_empty() || !focus_gen_active(cancel_gen) {
         return None;
     }
     let tmpl = templates.get_or_insert_with(|| badge::Templates::build());
     let idx = badge::find_wechat_badge_row(hwnd, &fallback_rects, tmpl)?;
-    activate_uia_element(hwnd, Kind::WeChat, &fallback_els[idx]).then_some(fallback_pos[idx])
+    if !focus_gen_active(cancel_gen) {
+        return None;
+    }
+    activate_uia_element(hwnd, Kind::WeChat, &fallback_els[idx], cancel_gen)
+        .then_some(fallback_pos[idx])
 }
 
 unsafe fn find_qq_session_list(
@@ -2041,6 +2181,7 @@ unsafe fn switch_qq_to_messages_tab(
     hwnd: HWND,
     walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
     scope: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    cancel_gen: u64,
 ) -> bool {
     use windows::Win32::UI::Accessibility::{
         IUIAutomationTogglePattern, ToggleState_On, UIA_ButtonControlTypeId, UIA_TogglePatternId,
@@ -2049,7 +2190,7 @@ unsafe fn switch_qq_to_messages_tab(
     q.push_back(scope.clone());
     let mut visited = 0usize;
     while let Some(cur) = q.pop_front() {
-        if visited >= 1200 {
+        if !focus_gen_active(cancel_gen) || visited >= 1200 {
             break;
         }
         visited += 1;
@@ -2065,6 +2206,9 @@ unsafe fn switch_qq_to_messages_tab(
             if class_has_token(&cls, "nav-item")
                 && (name.contains("消息") || name.to_ascii_lowercase().contains("message"))
             {
+                if !focus_gen_active(cancel_gen) {
+                    return false;
+                }
                 if let Ok(tp) =
                     cur.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                 {
@@ -2072,7 +2216,7 @@ unsafe fn switch_qq_to_messages_tab(
                         return true;
                     }
                 }
-                return activate_uia_element(hwnd, Kind::Qq, &cur);
+                return activate_uia_element(hwnd, Kind::Qq, &cur, cancel_gen);
             }
         }
         let mut child = walker.GetFirstChildElement(&cur).ok();
@@ -2127,8 +2271,12 @@ unsafe fn focus_qq_unread(
     hwnd: HWND,
     after_current: bool,
     last_pos: Option<usize>,
+    cancel_gen: u64,
 ) -> Option<usize> {
     use windows::Win32::UI::Accessibility::UIA_AutomationIdPropertyId;
+    if !focus_gen_active(cancel_gen) {
+        return None;
+    }
     let Ok(root) = uia.ElementFromHandle(windows::Win32::Foundation::HWND(hwnd)) else {
         return None;
     };
@@ -2143,10 +2291,12 @@ unsafe fn focus_qq_unread(
     let list = match find_qq_session_list(&walker, &scope) {
         Some(el) => el,
         None => {
-            if !switch_qq_to_messages_tab(hwnd, &walker, &scope) {
+            if !switch_qq_to_messages_tab(hwnd, &walker, &scope, cancel_gen) {
                 return None;
             }
-            std::thread::sleep(Duration::from_millis(120));
+            if !sleep_until_cancel(120, cancel_gen) {
+                return None;
+            }
             let Some(el) = find_qq_session_list(&walker, &scope) else {
                 return None;
             };
@@ -2161,6 +2311,9 @@ unsafe fn focus_qq_unread(
     q.push_back(list);
     let mut visited = 0usize;
     while let Some(cur) = q.pop_front() {
+        if !focus_gen_active(cancel_gen) {
+            return None;
+        }
         if visited >= 400 || items.len() >= 40 {
             break;
         }
@@ -2199,17 +2352,22 @@ unsafe fn focus_qq_unread(
         0
     };
     for (pos, (_, cls, item)) in items.into_iter().enumerate().skip(start_pos) {
+        if !focus_gen_active(cancel_gen) {
+            return None;
+        }
         if qq_contact_item_unread(&raw, &item) {
             if class_has_token(&cls, "recent-contact-item--selected") {
                 return (!after_current).then_some(pos);
             }
-            if activate_uia_element(hwnd, Kind::Qq, &item) {
-                std::thread::sleep(Duration::from_millis(60));
+            if activate_uia_element(hwnd, Kind::Qq, &item, cancel_gen) {
+                if !sleep_until_cancel(60, cancel_gen) {
+                    return Some(pos);
+                }
                 let selected_now = item
                     .CurrentClassName()
                     .map(|s| class_has_token(&s.to_string(), "recent-contact-item--selected"))
                     .unwrap_or(true);
-                if !selected_now {
+                if !selected_now && focus_gen_active(cancel_gen) {
                     if let Ok(br) = item.CurrentBoundingRectangle() {
                         let sub = FindWindowExW(
                             hwnd,
@@ -2217,7 +2375,7 @@ unsafe fn focus_qq_unread(
                             w!("Chrome_RenderWidgetHostHWND"),
                             null(),
                         );
-                        post_client_click(if sub.is_null() { hwnd } else { sub }, br);
+                        post_client_click(if sub.is_null() { hwnd } else { sub }, br, cancel_gen);
                     }
                 }
                 return Some(pos);
@@ -2238,6 +2396,7 @@ unsafe fn focus_unread_with_retry(
     after_current: bool,
     last_pos: Option<usize>,
     templates: &mut Option<badge::Templates>,
+    cancel_gen: u64,
 ) -> Option<Option<usize>> {
     let delays: &[u64] = if after_current {
         &[30]
@@ -2245,16 +2404,23 @@ unsafe fn focus_unread_with_retry(
         &[100, 180, 260]
     };
     for &delay_ms in delays {
-        std::thread::sleep(Duration::from_millis(delay_ms));
+        if !sleep_until_cancel(delay_ms, cancel_gen) {
+            return Some(None); // 已被用户点击对话或新切号取消，立即中止
+        }
         if !is_active_embedded(host, pane, hwnd, pid) {
             return Some(None); // 用户已切走或弹出，直接放弃不再回退
         }
         let found = match kind {
-            Kind::WeChat => focus_wechat_unread(uia, hwnd, after_current, last_pos, templates),
-            Kind::Qq => focus_qq_unread(uia, hwnd, after_current, last_pos),
+            Kind::WeChat => {
+                focus_wechat_unread(uia, hwnd, after_current, last_pos, templates, cancel_gen)
+            }
+            Kind::Qq => focus_qq_unread(uia, hwnd, after_current, last_pos, cancel_gen),
         };
         if let Some(pos) = found {
             return Some(Some(pos));
+        }
+        if !focus_gen_active(cancel_gen) {
+            return Some(None);
         }
     }
     None
@@ -2319,10 +2485,14 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                     hwnd,
                     pid,
                     generation,
+                    cancel_gen,
                     kind,
                     pane,
                     after_current,
                 } => {
+                    if !focus_gen_active(cancel_gen) {
+                        continue;
+                    }
                     let prev = last_focused.get(&(hwnd, generation)).copied();
                     match focus_unread_with_retry(
                         uia,
@@ -2334,6 +2504,7 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                         after_current,
                         prev,
                         &mut templates,
+                        cancel_gen,
                     ) {
                         Some(Some(pos)) => {
                             last_focused.insert((hwnd, generation), pos);
@@ -2341,7 +2512,7 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                         Some(None) => {}
                         None => {
                             last_focused.remove(&(hwnd, generation));
-                            if after_current {
+                            if after_current && focus_gen_active(cancel_gen) {
                                 PostMessageW(owner as _, NEXT_UNREAD_MISS, hwnd, generation as isize);
                             }
                         }
@@ -2564,5 +2735,42 @@ fn unread_session_filtering_rules() {
         let lp = pack_screen_point(x, y);
         assert_eq!((lp & 0xffff) as i16 as i32, x);
         assert_eq!(((lp >> 16) & 0xffff) as i16 as i32, y);
+    }
+}
+
+#[test]
+fn nonblocking_window_count_reads_titles_accurately() {
+    unsafe {
+        let w = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("微信"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!w.is_null());
+        for (title, kind, expected) in [
+            ("微信", Kind::WeChat, Some(0)),
+            ("[18] 微信", Kind::WeChat, Some(18)),
+            ("WeChat (3)", Kind::WeChat, Some(3)),
+            ("微信（99+）", Kind::WeChat, Some(99)),
+            ("微信登录", Kind::WeChat, None),
+            ("QQ", Kind::Qq, Some(0)),
+            ("[7] QQ", Kind::Qq, Some(7)),
+            ("QQ (99+)", Kind::Qq, Some(99)),
+            ("QQ音乐", Kind::Qq, None),
+        ] {
+            let t = wide(title);
+            assert_ne!(SetWindowTextW(w, t.as_ptr()), 0);
+            assert_eq!(window_count(kind, w), expected, "title={title}");
+        }
+        DestroyWindow(w);
     }
 }

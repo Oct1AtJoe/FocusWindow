@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 use windows_sys::Win32::Storage::Xps::{PrintWindow, PW_CLIENTONLY};
 
 pub const READY: u32 = WM_APP + 2;
@@ -219,13 +220,87 @@ impl Templates {
     }
 }
 
-pub fn worker(host: HWND) -> (SyncSender<Request>, Receiver<SampleResult>) {
+#[derive(Default)]
+struct QueueState {
+    pending: Vec<Request>,
+    closed: bool,
+}
+
+impl QueueState {
+    fn push(&mut self, req: Request) {
+        if let Some(slot) = self
+            .pending
+            .iter_mut()
+            .find(|r| r.hwnd == req.hwnd && r.pane == req.pane)
+        {
+            *slot = req;
+        } else {
+            self.pending.push(req);
+        }
+    }
+
+    fn pop(&mut self) -> Option<Request> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(self.pending.remove(0))
+        }
+    }
+}
+
+pub struct Sender {
+    shared: Arc<(Mutex<QueueState>, Condvar)>,
+}
+
+impl Sender {
+    pub fn send(&self, req: Request) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut q) = lock.lock() {
+            if !q.closed {
+                q.push(req);
+                cvar.notify_one();
+            }
+        }
+    }
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut q) = lock.lock() {
+            q.closed = true;
+            cvar.notify_one();
+        }
+    }
+}
+
+pub fn worker(host: HWND) -> (Sender, Receiver<SampleResult>) {
     let owner = host as usize;
-    let (tx, rx) = mpsc::sync_channel::<Request>(16);
+    let shared = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
+    let worker_shared = Arc::clone(&shared);
     let (out_tx, out_rx) = mpsc::channel::<SampleResult>();
     std::thread::spawn(move || {
         let templates = unsafe { Templates::build() };
-        while let Ok(job) = rx.recv() {
+        let (lock, cvar) = &*worker_shared;
+        loop {
+            let job = {
+                let Ok(mut q) = lock.lock() else {
+                    break;
+                };
+                while q.pending.is_empty() && !q.closed {
+                    q = match cvar.wait(q) {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                }
+                if q.closed && q.pending.is_empty() {
+                    break;
+                }
+                let Some(job) = q.pop() else {
+                    continue;
+                };
+                job
+            };
             if PAUSED.load(Ordering::Relaxed) {
                 continue;
             }
@@ -259,7 +334,7 @@ pub fn worker(host: HWND) -> (SyncSender<Request>, Receiver<SampleResult>) {
             }
         }
     });
-    (tx, out_rx)
+    (Sender { shared }, out_rx)
 }
 
 // 查找微信 4.x 内部的实际渲染子窗口（MMUIRenderSubWindow / MMUIRenderSubWindowHW）及其相对主窗口客户区的偏移。
@@ -777,4 +852,30 @@ fn wechat_strip_picks_first_numbered_badge_and_skips_dot() {
         find_badge_row_in_strip(&strip, sw, sh, (100, 81), &boxes, 96, &templates),
         Some(2)
     );
+}
+
+#[test]
+fn queue_coalesces_by_hwnd_and_pane() {
+    let make = |hwnd, pane, generation, allow_full| Request {
+        kind: Kind::WeChat,
+        hwnd,
+        pid: 100,
+        pane,
+        generation,
+        root: 1,
+        allow_full,
+    };
+    let mut q = QueueState::default();
+    for g in 1..=20 {
+        q.push(make(1, 10, g, g % 2 == 0));
+        if g <= 10 {
+            q.push(make(2, 20, g, false));
+        }
+    }
+    assert_eq!(q.pending.len(), 2);
+    let first = q.pop().unwrap();
+    assert_eq!((first.hwnd, first.pane, first.generation, first.allow_full), (1, 10, 20, true));
+    let second = q.pop().unwrap();
+    assert_eq!((second.hwnd, second.pane, second.generation), (2, 20, 10));
+    assert!(q.pop().is_none());
 }

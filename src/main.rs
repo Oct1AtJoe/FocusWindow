@@ -158,7 +158,7 @@ struct App {
     shell: u32,
     taskbar: u32,
     taskbar_btn: u32,
-    sampler: std::sync::mpsc::SyncSender<badge::Request>,
+    sampler: badge::Sender,
     badge_rx: std::sync::mpsc::Receiver<badge::SampleResult>,
     account_tx: std::sync::mpsc::SyncSender<client::UiaRequest>,
     account_rx: std::sync::mpsc::Receiver<client::AccountResult>,
@@ -166,6 +166,7 @@ struct App {
     suppress_restore_until: Option<Instant>,
     client_drag: Option<ClientDrag>,
     last_pane_click: Option<(HWND, POINT, u64)>,
+    last_pane_input: Option<Instant>,
     resizing: bool,
 }
 
@@ -192,6 +193,7 @@ impl App {
         let taskbar_badge = notify::TaskbarBadge::new();
         let (sampler, badge_rx) = badge::worker(host);
         let (account_tx, account_rx) = client::account_worker(host);
+        let tray_flash = notify::TrayFlash::start(host);
         let tray = desktop::tray(host, NIM_ADD, 0, false, pulse.icon());
         Self {
             host,
@@ -221,7 +223,7 @@ impl App {
             pulse,
             taskbar_badge,
             native_click: notify::NativeClick::default(),
-            tray_flash: notify::TrayFlash::default(),
+            tray_flash,
             startup: std::env::args().nth(1).as_deref() == Some("--startup"),
             shell: {
                 let s = RegisterWindowMessageW(w!("SHELLHOOK"));
@@ -238,6 +240,7 @@ impl App {
             suppress_restore_until: None,
             client_drag: None,
             last_pane_click: None,
+            last_pane_input: None,
             resizing: false,
         }
     }
@@ -626,15 +629,13 @@ impl App {
 
     unsafe fn refresh_list(&mut self) {
         self.ensure_active();
+        self.tray_flash.sync_clients(&self.clients);
         if self.clients.iter().any(|c| c.embedded.is_some()) {
             self.hide_qq_tabs();
             SetTimer(self.host, notify::TRAY_INPUT, 15, None);
-            SetTimer(self.host, notify::TRAY_FLASH, 150, None);
         } else {
             KillTimer(self.host, notify::TRAY_INPUT);
             self.native_click = notify::NativeClick::default();
-            KillTimer(self.host, notify::TRAY_FLASH);
-            self.tray_flash = notify::TrayFlash::default();
         }
         self.update_badges();
     }
@@ -840,6 +841,9 @@ impl App {
             && self.current().is_some_and(|c| c.embedded.is_some())
             && self.clients[i].embedded.is_some()
             && IsIconic(self.host) == 0;
+        if !same_account || activate {
+            client::cancel_focus_unread();
+        }
         if !same_account {
             if let Some(old) = prev_idx.and_then(|p| self.clients.get(p)) {
                 old.deactivate();
@@ -884,8 +888,13 @@ impl App {
                 SetForegroundWindow(self.host);
             }
             self.clients[i].activate();
-            // 给合成窗口一帧时间完成切换。即使已有图，也允许纠正旧帧。
-            self.clients[i].avatar_probe_at = Some(Instant::now() + Duration::from_millis(100));
+            // 仅当账号或有效头像缺失时才在切号后补采，已有账号与头像后切号不再重复全树 UIA ProbeAccount。
+            let c = &mut self.clients[i];
+            if c.account.is_none()
+                || (c.badge_mode == desktop::BadgeMode::Account && c.account_avatar.is_none())
+            {
+                c.avatar_probe_at = Some(Instant::now() + Duration::from_millis(100));
+            }
             SetTimer(self.host, FIT_TIMER, 120, None);
         }
     }
@@ -1239,6 +1248,7 @@ impl App {
         let Some(idx) = self.index_of(id) else {
             return false;
         };
+        client::cancel_focus_unread();
         if !self.clients[idx].detach(&mut self.taskbar_badge) {
             self.show_toast("窗口未能弹出，请稍后重试");
             return false;
@@ -1292,6 +1302,9 @@ impl App {
         let mut changed = false;
         let host_live = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
         let active_idx = self.active_index();
+        let active_input_quiet = self
+            .last_pane_input
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(900));
         for (i, c) in self.clients.iter_mut().enumerate() {
             if c.embedded.is_none() || !c.valid() {
                 continue;
@@ -1302,8 +1315,12 @@ impl App {
                     changed = true;
                 }
             }
+            // 用户正在与当前活跃前台窗口交互的 900ms 静默期内跳过其 PrintWindow，后台窗口照常采样。
+            if active_idx == Some(i) && host_live && !c.parked() && active_input_quiet {
+                continue;
+            }
             let Some(e) = &c.embedded else { continue };
-            let _ = self.sampler.try_send(badge::Request {
+            self.sampler.send(badge::Request {
                 kind: c.kind,
                 hwnd: c.hwnd as usize,
                 pid: c.pid,
@@ -1420,6 +1437,7 @@ impl App {
                 && IsIconic(self.host) == 0
                 && IsWindowVisible(self.host) != 0
             {
+                self.last_pane_input = Some(Instant::now());
                 return;
             }
         }
@@ -1603,7 +1621,16 @@ impl App {
         self.client_drag = Some(drag);
     }
 
+    unsafe fn handle_pane_input(&mut self) {
+        client::cancel_focus_unread();
+        self.last_pane_input = Some(Instant::now());
+        self.last_pane_click = None;
+    }
+
     unsafe fn handle_pane_click(&mut self, pane: HWND, lp: isize) {
+        // 第一时间取消挂起中的 UIA FocusUnread 并刷新前台交互静默期，绝不抢点或阻塞用户对话点击。
+        client::cancel_focus_unread();
+        self.last_pane_input = Some(Instant::now());
         if self.resizing
             || self.modal_open
             || self.client_drag.is_some()
@@ -1619,11 +1646,16 @@ impl App {
         else {
             return;
         };
-        let now = GetTickCount64();
         let pt = POINT {
             x: (lp & 0xffff) as i16 as i32,
             y: ((lp >> 16) & 0xffff) as i16 as i32,
         };
+        let dpi = GetDpiForWindow(pane).max(96) as i32;
+        if pt.y < 0 || pt.y > ui::scale(64, dpi) {
+            self.last_pane_click = None;
+            return;
+        }
+        let now = GetTickCount64();
         let is_dbl = self.last_pane_click.is_some_and(|(prev_pane, prev_pt, prev_t)| {
             prev_pane == pane
                 && now.saturating_sub(prev_t) <= GetDoubleClickTime().max(200) as u64
@@ -1689,10 +1721,12 @@ impl App {
     unsafe fn focus_unread(&self, i: usize, after_current: bool) {
         if let Some(c) = self.clients.get(i).filter(|c| c.valid()) {
             if let Some(e) = &c.embedded {
+                let cancel_gen = client::cancel_focus_unread();
                 let _ = self.account_tx.try_send(client::UiaRequest::FocusUnread {
                     hwnd: c.hwnd as usize,
                     pid: c.pid,
                     generation: c.generation,
+                    cancel_gen,
                     kind: c.kind,
                     pane: e.pane as usize,
                     after_current,
@@ -1771,6 +1805,7 @@ impl App {
     }
 
     unsafe fn show(&mut self, target: Option<usize>) {
+        client::cancel_focus_unread();
         KillTimer(self.host, notify::RESTORE);
         KillTimer(self.host, PARK_TIMER);
         self.suppress_restore_until = Some(Instant::now() + Duration::from_millis(300));
@@ -1823,6 +1858,7 @@ impl App {
     }
 
     unsafe fn release(&mut self) -> bool {
+        client::cancel_focus_unread();
         let mut ok = true;
         for c in &mut self.clients {
             ok &= c.detach(&mut self.taskbar_badge);
@@ -2529,7 +2565,7 @@ impl App {
                 self.update_tray();
             }
             WM_TIMER if wp == notify::TRAY_INPUT => {
-                if let Some(i) = self.native_click.poll(&self.clients, &mut self.tray_flash) {
+                if let Some(i) = self.native_click.poll(&self.clients, &self.tray_flash) {
                     let had_pending = self.clients[i].pending.is_some();
                     self.clients[i].hide_qq_tab(&mut self.taskbar_badge, true);
                     self.show(Some(i));
@@ -2538,20 +2574,18 @@ impl App {
                     }
                 }
             }
-            WM_TIMER if wp == notify::TRAY_FLASH => {
-                if !self.resizing {
-                    let updates = self.tray_flash.poll(&self.clients);
-                    let mut changed = false;
-                    for (num, active) in updates {
-                        if let Some(c) = self.clients.iter_mut().find(|c| c.number == num) {
-                            if c.set_tray_flash(active) {
-                                changed = true;
-                            }
+            notify::TRAY_FLASH_READY => {
+                let updates = self.tray_flash.take_updates();
+                let mut changed = false;
+                for (num, active) in updates {
+                    if let Some(c) = self.clients.iter_mut().find(|c| c.number == num) {
+                        if c.set_tray_flash(active) {
+                            changed = true;
                         }
                     }
-                    if changed {
-                        self.update_badges();
-                    }
+                }
+                if changed {
+                    self.update_badges();
                 }
             }
             notify::PULSE_STATE => {
@@ -2636,6 +2670,7 @@ impl App {
             }
             client::ACCOUNT_READY => self.apply_accounts(),
             client::PANE_CLICK => self.handle_pane_click(wp as HWND, lp),
+            client::PANE_INPUT => self.handle_pane_input(),
             CLIENT_EVENT => self.client_event(wp as u32, lp as HWND),
             WM_ENTERSIZEMOVE => {
                 self.resizing = true;
@@ -3488,9 +3523,11 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
             | ui::MOVE
             | CLIENT_EVENT
             | badge::RESULT_READY
+            | notify::TRAY_FLASH_READY
             | client::ACCOUNT_READY
             | client::NEXT_UNREAD_MISS
-            | client::PANE_CLICK => {
+            | client::PANE_CLICK
+            | client::PANE_INPUT => {
                 PostMessageW(w, m, wp, lp);
                 Some(0)
             }

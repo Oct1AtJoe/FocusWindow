@@ -37,6 +37,7 @@ const MOCK_ACCOUNT: u32 = WM_APP + 9;
 const MOCK_SESSIONS: u32 = WM_APP + 10;
 const MOCK_LAST_SESSION: u32 = WM_APP + 11;
 const MOCK_MOVE_INFO: u32 = WM_APP + 12;
+const MOCK_NCHITTEST_COUNT: u32 = WM_APP + 13;
 
 unsafe extern "system" fn mock_list_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     if m == WM_COMMAND {
@@ -741,6 +742,8 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             0
         }
         WM_NCHITTEST => {
+            let cnt = (GetPropW(w, w!("MOW_NCHIT_CNT")) as usize).saturating_add(1);
+            SetPropW(w, w!("MOW_NCHIT_CNT"), cnt as HANDLE);
             let mut pt = POINT {
                 x: (lp & 0xffff) as i16 as i32,
                 y: ((lp >> 16) & 0xffff) as i16 as i32,
@@ -749,6 +752,13 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 return HTCAPTION as isize;
             }
             DefWindowProcW(w, m, wp, lp)
+        }
+        MOCK_NCHITTEST_COUNT => {
+            let v = GetPropW(w, w!("MOW_NCHIT_CNT")) as isize;
+            if wp != 0 {
+                RemovePropW(w, w!("MOW_NCHIT_CNT"));
+            }
+            v
         }
         MOCK_MINIMIZE => {
             ShowWindow(w, SW_MINIMIZE);
@@ -2359,12 +2369,55 @@ fn wechat_avatars_follow_their_own_windows() {
         let offset = (12 * GetDpiForWindow(host) as isize + 48) / 96;
         let sample = (pt >> 16) * w as isize + (pt & 0xffff) - offset;
         assert_eq!(pixels[sample as usize] & 0xffffff, 0xffffff, "QQ left stripe shifted");
+        // 已有账号与有效头像后，切换账号不再重复触发冗余全树 UIA ProbeAccount。
         send(wb, MOCK_SUB_RENDER, 0, 0);
         send(wb, MOCK_ACCOUNT, 2, 0x1818ed);
         click_account(host, 1);
-        wait_for("same initial artwork allowed", || colors()[1] == 0xed1818);
+        thread::sleep(Duration::from_millis(260));
+        assert_eq!(colors()[1], 0x1818ed, "existing avatar must not trigger redundant ProbeAccount on switch");
+
+        // 新窗口无缓存头像时，允许与现有账号使用相同初始图案；快速切号补采仍独立准确不串帧。
         click_account(host, 0);
-        send(wb, MOCK_ACCOUNT, 2, 0xed1818);
+        drop(b);
+        wait_for("old second wechat removed", || list_count(host) == 2);
+        let b2 = spawn(mock, "--exact mock_window", label);
+        let wb2 = find(&b2, w!("Qt51514QWindowIcon"));
+        send(host, WM_COMMAND, 103, 0);
+        wait_for("replacement wechat discovered", || list_count(host) == 3);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("replacement wechat attached", || {
+            GetAncestor(wb2, GA_ROOT) == host
+        });
+        let b2_idx = (0..3)
+            .find(|&i| send(host, QUERY_STATE, 7, i as isize) == wb2 as usize)
+            .unwrap();
+        if b2_idx != 1 {
+            drag_account(host, b2_idx, 1);
+        }
+        click_account(host, 0);
+        send(wb2, MOCK_ACCOUNT, 2, 0x1818ed);
+        click_account(host, 1);
+        wait_for("same initial artwork allowed", || colors()[1] == 0xed1818);
+
+        click_account(host, 0);
+        drop(b2);
+        wait_for("second replacement removed", || list_count(host) == 2);
+        let b3 = spawn(mock, "--exact mock_window", label);
+        let wb3 = find(&b3, w!("Qt51514QWindowIcon"));
+        send(host, WM_COMMAND, 103, 0);
+        wait_for("third wechat discovered", || list_count(host) == 3);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("third wechat attached", || {
+            GetAncestor(wb3, GA_ROOT) == host
+        });
+        let b3_idx = (0..3)
+            .find(|&i| send(host, QUERY_STATE, 7, i as isize) == wb3 as usize)
+            .unwrap();
+        if b3_idx != 1 {
+            drag_account(host, b3_idx, 1);
+        }
+        click_account(host, 0);
+        send(wb3, MOCK_ACCOUNT, 2, 0xed1818);
         for index in [1, 0, 1, 0] {
             send(host, WM_APP + 4, index, 0);
         }
@@ -2375,6 +2428,7 @@ fn wechat_avatars_follow_their_own_windows() {
         wait_for("avatars follow reorder", || colors() == [0x1818ed, 0xed1818, 0x18ed18]);
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(b3);
         drop(qq_proc);
         fs::remove_file(qq_path).unwrap();
         let _ = fs::remove_file(exe.with_extension("json"));
@@ -3756,5 +3810,119 @@ fn embedded_syncs_wm_move_across_moves_sidebar_and_park() {
         fs::remove_file(qq).unwrap();
         let _ = fs::remove_file(exe.with_extension("json"));
         println!("PASS: embedded WeChat/QQ sync WM_MOVE across host move, sidebar toggle, and off-screen unpark");
+    });
+}
+
+#[test]
+fn pane_click_gates_nchittest_and_cancels_focus_unread() {
+    test_desktop("pane-click-gate", |exe, mock, label| unsafe {
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+        send(wx1, MOCK_SESSIONS, 1, 0);
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("two wechat discovered", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("both attached", || {
+            GetAncestor(wx1, GA_ROOT) == host && GetAncestor(wx2, GA_ROOT) == host
+        });
+        let i_wx1 = if send(host, QUERY_STATE, 7, 0) == wx1 as usize {
+            0
+        } else {
+            1
+        };
+        let i_wx2 = 1 - i_wx1;
+
+        send(host, WM_APP + 4, i_wx1, 0);
+        wait_for("wx1 active", || in_host(host, wx1));
+        thread::sleep(Duration::from_millis(320));
+
+        let pane1 = GetParent(wx1);
+        let dpi = GetDpiForWindow(pane1).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+
+        // 1) 正文区（y > 64 DIP）快速双击绝不向客户端发送同步 WM_NCHITTEST，也不会误最大化宿主。
+        send(wx1, MOCK_NCHITTEST_COUNT, 1, 0);
+        let body_lp = (((px(180) as u16) as isize) << 16) | ((px(180) as u16) as isize);
+        send(pane1, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, body_lp);
+        thread::sleep(Duration::from_millis(30));
+        send(pane1, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, body_lp);
+        thread::sleep(Duration::from_millis(160));
+        assert_eq!(IsZoomed(host), 0, "body double-click must not maximize host");
+        assert_eq!(
+            send(wx1, MOCK_NCHITTEST_COUNT, 0, 0),
+            0,
+            "body double-click must not send synchronous WM_NCHITTEST to client"
+        );
+
+        // 顶部标题栏区（y <= 64 DIP）双击仍正常通过 WM_NCHITTEST 兜底触发最大化与还原。
+        let top_lp = (((px(18) as u16) as isize) << 16) | ((px(120) as u16) as isize);
+        send(pane1, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, top_lp);
+        thread::sleep(Duration::from_millis(30));
+        send(pane1, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, top_lp);
+        wait_for("top titlebar double-click maximizes host", || {
+            IsZoomed(host) != 0
+        });
+        assert!(
+            send(wx1, MOCK_NCHITTEST_COUNT, 0, 0) > 0,
+            "top titlebar double-click should probe WM_NCHITTEST"
+        );
+        thread::sleep(Duration::from_millis(320));
+        send(pane1, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, top_lp);
+        thread::sleep(Duration::from_millis(30));
+        send(pane1, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, top_lp);
+        wait_for("top titlebar double-click restores host", || {
+            IsZoomed(host) == 0
+        });
+
+        // 2) 切到有未读的账号后，用户立刻点击右侧 pane（左键/右键），挂起中的 FocusUnread 须即时取消，绝不抢点会话。
+        let total_unread = || (send(host, WM_APP + 7, 0, 0) >> 8) as u32;
+        for (title, expected, btn) in [
+            (w!("微信 (2)"), 2u32, WM_LBUTTONDOWN as usize),
+            (w!("微信 (3)"), 3u32, WM_RBUTTONDOWN as usize),
+        ] {
+            send(host, WM_APP + 4, i_wx2, 0);
+            wait_for("switched to wx2", || in_host(host, wx2));
+            send(wx1, MOCK_LAST_SESSION, 1, 0);
+            send(wx1, WM_SETTEXT, 0, title as _);
+            wait_for("cross-process nonblocking window_count updated", || {
+                total_unread() == expected && (send(host, WM_APP + 7, 0, 0) & 1) != 0
+            });
+            send(host, WM_APP + 4, i_wx1, 0);
+            send(pane1, WM_PARENTNOTIFY, btn, body_lp);
+            thread::sleep(Duration::from_millis(700));
+            assert_eq!(
+                send(wx1, MOCK_LAST_SESSION, 0, 0),
+                0,
+                "user click on pane must cancel pending FocusUnread (btn={btn})"
+            );
+        }
+
+        // 3) 不点击 pane 时，切到未读账号仍正常自动定位到首个普通未读会话 102，且清空标题后未读归零。
+        send(host, WM_APP + 4, i_wx2, 0);
+        wait_for("switched back to wx2", || in_host(host, wx2));
+        send(wx1, MOCK_LAST_SESSION, 1, 0);
+        send(wx1, WM_SETTEXT, 0, w!("微信 (4)") as _);
+        wait_for("wx1 unread 4 ready", || total_unread() == 4);
+        send(host, WM_APP + 4, i_wx1, 0);
+        wait_for("uninterrupted switch still focuses unread session 102", || {
+            in_host(host, wx1) && send(wx1, MOCK_LAST_SESSION, 0, 0) == 102
+        });
+        send(wx1, WM_SETTEXT, 0, w!("微信") as _);
+        wait_for("nonblocking window_count clears back to 0", || {
+            total_unread() == 0
+        });
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(wx1_proc);
+        drop(wx2_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: pane y<=64 DIP gate skips body WM_NCHITTEST, pane click cancels pending FocusUnread, nonblocking window_count");
     });
 }
