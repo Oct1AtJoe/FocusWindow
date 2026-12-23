@@ -2,9 +2,9 @@
 
 Windows 11 x64 微信与 QQ 窗口管理器（Orbit 灵动悬浮布局）。使用 Rust、Win32、Direct2D 和 DirectWrite，单 EXE 静态 CRT 发布，可直接复制到任意可写目录运行，无需安装 .NET 或网页运行时。
 
-![Focus Window 实机界面预览](assets/preview.png)
-
 ![Focus Window 功能速览](assets/focus-window-features.png)
+
+![Focus Window 实机界面预览](assets/preview.png)
 
 ## 首次使用
 
