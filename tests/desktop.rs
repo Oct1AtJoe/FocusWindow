@@ -46,6 +46,9 @@ const MOCK_IME_DIAG: u32 = WM_APP + 15;
 const MOCK_CANCEL_COUNT: u32 = WM_APP + 16;
 const MOCK_DELAY_POS: u32 = WM_APP + 17;
 
+#[path = "desktop/wechat_compat.rs"]
+mod wechat_compat;
+
 unsafe extern "system" fn mock_list_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     if m == WM_COMMAND {
         let id = wp & 0xffff;
@@ -186,6 +189,9 @@ unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -
             0
         }
         WM_PRINTCLIENT | WM_PRINT => {
+            if !GetPropW(parent, w!("MOW_TRACK_DOCK")).is_null() {
+                SetPropW(parent, w!("MOW_PRINT_SEEN"), 1 as HANDLE);
+            }
             if GetWindowLongPtrW(w, GWLP_USERDATA) == 0 {
                 paint_mock_badge(w, wp as HDC, has_dot);
                 paint_mock_avatar(parent, wp as HDC);
@@ -197,6 +203,18 @@ unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -
 }
 
 unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    if matches!(m, WM_SIZE | WM_PRINT | WM_PRINTCLIENT)
+        && !GetPropW(w, w!("MOW_TRACK_DOCK")).is_null()
+    {
+        if m == WM_SIZE && wp == SIZE_RESTORED as usize
+            && ((lp & 0xffff) <= 1 || ((lp >> 16) & 0xffff) <= 1)
+        {
+            SetPropW(w, w!("MOW_TINY_SIZE"), 1 as HANDLE);
+        }
+        if m == WM_PRINT || (m == WM_PRINTCLIENT && lp != 0) {
+            SetPropW(w, w!("MOW_PRINT_SEEN"), 1 as HANDLE);
+        }
+    }
     match m {
         WM_ACTIVATE => {
             let active = (wp as u16) != (WA_INACTIVE as u16);

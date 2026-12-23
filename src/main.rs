@@ -30,6 +30,7 @@ mod dialogs;
 mod notify;
 mod ui;
 mod updater;
+mod wechat_close;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -1170,6 +1171,10 @@ impl App {
         let area = ui::embed_area(self.host, self.settings.collapsed);
         let active_idx = self.active_index();
         for (i, c) in self.clients.iter_mut().enumerate() {
+            // 不采集后台图像时，微信容器留在宿主内，避免切号时反复换父窗。
+            if self.settings.low_interference(c.kind) {
+                continue;
+            }
             if c.embedded.is_some() && c.valid() {
                 let was_parked = c.parked();
                 match c.sync_surface(self.host, live, active_idx == Some(i), area) {
@@ -1278,6 +1283,11 @@ impl App {
                 c.place(area, false, visible, self.resizing, reorder);
             }
         }
+        // 微信自身的 × 会收起 Qt 界面，仅用 ShowWindow 恢复外框无法唤醒内容。
+        let host_close = visible && self.current().is_some_and(|c| {
+            self.settings.low_interference(c.kind) && !c.parked() && wechat_close::is_qt(c.hwnd)
+        });
+        wechat_close::place(self.host, area, host_close);
         if visible && !self.resizing {
             self.schedule_fit_retry(true);
         } else {
@@ -1680,6 +1690,9 @@ impl App {
     unsafe fn probe_accounts(&mut self) {
         let now = Instant::now();
         for c in &mut self.clients {
+            if self.settings.low_interference(c.kind) {
+                continue;
+            }
             let need_account = c.account.is_none() && c.account_probes < 8;
             // 后台账号也要补采，但不能从重叠的桌面位置取图。
             let need_avatar = c.badge_mode == desktop::BadgeMode::Account
@@ -1849,6 +1862,11 @@ impl App {
             }
             self.tray_flash.refresh_ids();
             self.refresh_list();
+            // 保留已接入的当前账号时，select 会跳过布局。先排好新增容器，
+            // 否则 FIT_TIMER 会按创建时的 1×1 占位尺寸缩放后台客户端。
+            if target != first {
+                self.layout();
+            }
             self.select(target, true);
             self.probe_accounts();
         } else if let Some(failed_i) = first_failed {
@@ -1987,6 +2005,10 @@ impl App {
                     changed = true;
                 }
             }
+            // 兼容模式保留标题计数，不向微信发送 PrintWindow 请求。
+            if self.settings.low_interference(c.kind) {
+                continue;
+            }
             // 用户正在与当前活跃前台窗口交互的 900ms 静默期内跳过其 PrintWindow，后台窗口照常采样。
             if active_idx == Some(i) && host_live && !c.parked() && active_input_quiet {
                 continue;
@@ -2039,6 +2061,14 @@ impl App {
             return;
         };
         let c = &mut self.clients[i];
+        // 兼容模式下两个微信仍是宿主的子窗。宿主隐藏时，Windows 可能把前台
+        // 和焦点交给另一个不可见的微信。这不是用户还原；保留显式的还原事件。
+        if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_FOCUS)
+            && self.settings.low_interference(c.kind)
+            && IsWindowVisible(self.host) == 0
+        {
+            return;
+        }
         if matches!(
             event,
             EVENT_SYSTEM_MINIMIZEEND | EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW
@@ -2425,6 +2455,9 @@ impl App {
 
     unsafe fn focus_unread(&self, i: usize, after_current: bool) {
         if let Some(c) = self.clients.get(i).filter(|c| c.valid()) {
+            if self.settings.low_interference(c.kind) {
+                return;
+            }
             if let Some(e) = &c.embedded {
                 let cancel_gen = client::cancel_focus_unread();
                 let _ = self.account_tx.try_send(client::UiaRequest::FocusUnread {
@@ -2499,7 +2532,12 @@ impl App {
         }
         if let Some(cur) = self.active_index() {
             let c = &self.clients[cur];
-            if c.embedded.is_some() && c.unread() && c.valid() {
+            // 兼容模式不启动 UIA，也就不会收到 NEXT_UNREAD_MISS，直接轮换账号。
+            if !self.settings.low_interference(c.kind)
+                && c.embedded.is_some()
+                && c.unread()
+                && c.valid()
+            {
                 self.focus_unread(cur, true);
                 return;
             }
@@ -4112,6 +4150,9 @@ unsafe fn handle_nchittest(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
 
 unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     match m {
+        WM_DRAWITEM if wp == ui::WIN_CLOSE && lp != 0 => {
+            return wechat_close::draw(w, lp);
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             return 0;

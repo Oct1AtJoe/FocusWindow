@@ -1294,8 +1294,9 @@ impl Client {
         if (self.parked() && self.kind != Kind::Qq)
             || !self.valid()
             || GetWindowRect(e.pane, &mut pane_r) == 0
-            || pane_r.right <= pane_r.left
-            || pane_r.bottom <= pane_r.top
+            // 新容器在首次布局前只有 1×1，不能用占位尺寸缩放客户端。
+            || pane_r.right - pane_r.left <= 1
+            || pane_r.bottom - pane_r.top <= 1
             || IsHungAppWindow(self.hwnd) != 0
         {
             return true;
