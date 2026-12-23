@@ -3,7 +3,7 @@ set -euo pipefail
 
 MODE="universal"
 ARCH=""
-APP_VERSION="1.1.1"
+APP_VERSION="1.2.0"
 BUNDLE_ID="io.github.oct1atjoe.focuswindow"
 APP_NAME="Focus Window"
 
