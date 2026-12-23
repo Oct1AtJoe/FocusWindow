@@ -4889,8 +4889,11 @@ fn delayed_async_fit_retries_and_emits_real_wm_move() {
                 ((lp >> 16) & 0xffff) as i16 as i32,
             )
         };
+        // 等初始异步 fit 对齐且其 PostMessageW(WM_MOVE) 排空，避免上一拍残留计入下一拍断言。
         wait_for("wx initial fit aligned", || {
             client_size(wx) == client_size(pane)
+                && send(wx, MOCK_MOVE_INFO, 1, 0) > 0
+                && last_move(wx) == client_origin(wx)
         });
 
         // 模拟异步缩放延迟 280ms（明显超过单次 FIT_TIMER 120ms），验证有限重试最终对齐并补发真实 WM_MOVE。
@@ -4905,7 +4908,7 @@ fn delayed_async_fit_retries_and_emits_real_wm_move() {
             hr.top,
             hr.right - hr.left + 120,
             hr.bottom - hr.top + 80,
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE,
         );
         thread::sleep(Duration::from_millis(150));
         assert_ne!(
