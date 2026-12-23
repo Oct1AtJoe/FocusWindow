@@ -468,8 +468,8 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         (
             22,
             284.0,
-            "自启时自动接入候选窗口",
-            "仅开机自启时自动接入新发现窗口（需确认授权）",
+            "启动时自动接入候选窗口",
+            "打开或开机自启时一次性接入已有微信和 QQ",
             st.snap.auto_attach,
         ),
         (

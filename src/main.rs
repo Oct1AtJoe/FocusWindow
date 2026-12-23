@@ -181,6 +181,7 @@ struct App {
     native_click: notify::NativeClick,
     tray_flash: notify::TrayFlash,
     startup: bool,
+    startup_auto_attach: bool,
     shell: u32,
     taskbar: u32,
     taskbar_btn: u32,
@@ -235,6 +236,9 @@ impl App {
         let (update_tx, update_rx) = std::sync::mpsc::channel();
         let tray_flash = notify::TrayFlash::start(host);
         let tray = desktop::tray(host, NIM_ADD, 0, false, pulse.icon());
+        let hidden_startup =
+            startup_args.startup && tray && startup_args.updated_from.is_none();
+        let startup_auto_attach = hidden_startup && settings.auto_attach_enabled();
         Self {
             host,
             clients: vec![],
@@ -265,6 +269,7 @@ impl App {
             native_click: notify::NativeClick::default(),
             tray_flash,
             startup: startup_args.startup,
+            startup_auto_attach,
             shell: {
                 let s = RegisterWindowMessageW(w!("SHELLHOOK"));
                 SHELL_MSG.store(s, Ordering::Relaxed);
@@ -353,7 +358,7 @@ impl App {
             dark: self.dark,
             collapsed: self.settings.collapsed,
             autostart: desktop::autostart(),
-            auto_attach: self.settings.auto_attach_authorized == Some(true),
+            auto_attach: self.settings.auto_attach_enabled(),
             auto_check_update: self.settings.auto_check_update,
             current_version: updater::CURRENT_VERSION.to_owned(),
             update: self.update_view(),
@@ -1395,6 +1400,7 @@ impl App {
             keep
         });
         let reattach = std::mem::take(&mut self.pending_reattach);
+        let startup_auto_attach = std::mem::take(&mut self.startup_auto_attach);
         let mut changed = self.clients.len() != n;
         for mut c in client::discover() {
             if self.clients.iter().any(|old| old.hwnd == c.hwnd) {
@@ -1406,8 +1412,7 @@ impl App {
             let exact_reattach = reattach
                 .iter()
                 .any(|t| t.matches(c.hwnd as usize, c.pid, c.start_time));
-            if exact_reattach || (self.startup && self.settings.auto_attach_authorized == Some(true))
-            {
+            if exact_reattach || startup_auto_attach {
                 let _ = c.attach(self.host);
             }
             self.clients.push(c);
@@ -3358,38 +3363,15 @@ unsafe fn run_pending_modal(host: HWND) {
                             }
                         }
                         dialogs::SettingsAction::ToggleAutoAttach => {
-                            let (currently_on, cur_dark) = APP.with(|c| {
-                                c.try_borrow()
-                                    .ok()
-                                    .and_then(|s| {
-                                        s.as_ref().map(|a| {
-                                            (a.settings.auto_attach_authorized == Some(true), a.dark)
-                                        })
-                                    })
-                                    .unwrap_or((false, dark))
-                            });
-                            let next_val = if !currently_on {
-                                dialogs::show_confirm(
-                                    dlg,
-                                    cur_dark,
-                                    "授权自启自动接入？",
-                                    "启用后，开机自启时会自动接入新发现的微信/QQ 窗口。\n手动刷新或运行期间仍保持仅发现不强接。",
-                                    "授权启用",
-                                    false,
-                                )
-                            } else {
-                                false
-                            };
-                            if next_val != currently_on {
-                                APP.with(|cell| {
-                                    if let Ok(mut s) = cell.try_borrow_mut() {
-                                        if let Some(app) = s.as_mut() {
-                                            app.settings.auto_attach_authorized = Some(next_val);
-                                            app.save();
-                                        }
+                            APP.with(|cell| {
+                                if let Ok(mut s) = cell.try_borrow_mut() {
+                                    if let Some(app) = s.as_mut() {
+                                        let next_val = !app.settings.auto_attach_enabled();
+                                        app.settings.auto_attach_authorized = Some(next_val);
+                                        app.save();
                                     }
-                                });
-                            }
+                                }
+                            });
                         }
                         dialogs::SettingsAction::ToggleAutoCheckUpdate => {
                             APP.with(|cell| {
@@ -3452,7 +3434,7 @@ unsafe fn run_pending_modal(host: HWND) {
                             dark,
                             collapsed: false,
                             autostart: desktop::autostart(),
-                            auto_attach: false,
+                            auto_attach: true,
                             auto_check_update: true,
                             current_version: updater::CURRENT_VERSION.to_owned(),
                             update: updater::UpdateView::Idle,
@@ -4239,8 +4221,9 @@ unsafe fn run() {
         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
     );
     let maximized = settings.maximized;
+    let is_updated = startup_args.updated_from.is_some();
     let mut app = App::new(host, canvas, settings, startup_args);
-    let hidden = app.startup && app.tray;
+    let hidden = app.startup && app.tray && !is_updated;
     app.scan();
     app.layout();
     app.sync_update_timers(true);
@@ -4272,6 +4255,25 @@ unsafe fn run() {
     if !hidden {
         ShowWindow(host, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
         SetFocus(host);
+        if !is_updated {
+            APP.with(|cell| {
+                if let Ok(mut s) = cell.try_borrow_mut() {
+                    if let Some(app) = s.as_mut() {
+                        if app.settings.auto_attach_enabled() {
+                            let ids: Vec<u64> = app
+                                .clients
+                                .iter()
+                                .filter(|c| c.embedded.is_none())
+                                .map(|c| c.id)
+                                .collect();
+                            if !ids.is_empty() {
+                                app.dock_ids(&ids);
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

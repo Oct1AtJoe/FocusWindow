@@ -1536,6 +1536,14 @@ unsafe fn notification_routes(host: HWND, first: HWND, second: HWND) {
     println!("PASS: tray-only pulse, Kettu-style total unread taskbar badge, child deactivation sync, native activation priority");
 }
 
+fn write_auto_attach_disabled(exe: &Path) {
+    fs::write(
+        exe.with_extension("json"),
+        r#"{"auto_attach_authorized": false}"#,
+    )
+    .unwrap();
+}
+
 fn test_desktop(tag: &str, test: impl FnOnce(&Path, &Path, &str)) {
     unsafe {
         let label = format!("FocusWindowTest-{tag}-{}", std::process::id());
@@ -1596,6 +1604,7 @@ fn qq_native_restore() {
         let tab_bits = WS_EX_APPWINDOW | WS_EX_TOOLWINDOW;
         let original = style(q);
         let independent = style(other);
+        write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
         wait_for("QQ only", || list_count(host) == 2);
@@ -1656,6 +1665,7 @@ fn first_dock_qq_notification() {
             pid == qq_process.0.dwProcessId && IsIconic(q) != 0
         });
         assert_eq!(send(q, MOCK_SUB_RENDER, 4, 0), 0);
+        write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
         let pulse = || send(host, WM_APP + 7, 0, 0);
@@ -1758,6 +1768,7 @@ fn mixed_desktop() {
         let before = rect(a);
         let style = GetWindowLongW(a, GWL_STYLE);
         let exstyle = GetWindowLongW(a, GWL_EXSTYLE);
+        write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
         let action = |id| send(host, WM_COMMAND, id, 0);
@@ -2375,6 +2386,7 @@ fn wechat_avatars_follow_their_own_windows() {
         });
         send(wb, MOCK_SUB_RENDER, 1, 0);
         send(qq, MOCK_SUB_RENDER, 4, 1);
+        write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
         wait_for("three clients", || list_count(host) == 3);
@@ -2502,6 +2514,7 @@ fn account_note_and_number_reuse() {
         wait_for("first QQ extra hidden", || IsWindowVisible(q1_extra) == 0);
         send(q1, MOCK_ACCOUNT, 3, 0);
 
+        write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
         wait_for("three clients discovered", || list_count(host) == 3);
@@ -2752,6 +2765,7 @@ fn stage1_three_windows_rollback_and_exit() {
             (q1, rect(q1), GetWindowLongW(q1, GWL_STYLE)),
         ];
 
+        write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
         wait_for("4 windows discovered (2 wx + 1 qq + 1 incompatible wx)", || {
@@ -3060,6 +3074,7 @@ fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
         let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
         let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
 
+        write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
         wait_for("stage3 2 accounts discovered", || {
@@ -3194,16 +3209,23 @@ fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
         let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
         let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
 
-        // 1) 未授权旧配置 --startup 启动时绝不擅自接管候选窗口，保持独立运行！
+        // 1) 显式关闭 auto_attach_authorized 时，--startup 启动仅发现不接入，保持独立运行！
         let config = exe.with_extension("json");
-        fs::write(&config, r#"{"theme": 206, "collapsed": false}"#).unwrap();
+        fs::write(
+            &config,
+            r#"{"theme": 206, "collapsed": false, "auto_attach_authorized": false}"#,
+        )
+        .unwrap();
         let startup_app = spawn(exe, "--startup", label);
         let startup_host = find(&startup_app, w!("FocusWindow.Host"));
-        wait_for("startup without auth discovers candidates only", || {
+        wait_for("startup with auto_attach disabled discovers candidates only", || {
             list_count(startup_host) == 2
         });
         thread::sleep(Duration::from_millis(200));
-        assert!(GetParent(wx1).is_null() && GetParent(wx2).is_null(), "unauthorized startup must not auto-attach");
+        assert!(
+            GetParent(wx1).is_null() && GetParent(wx2).is_null(),
+            "disabled auto_attach startup must not auto-attach"
+        );
         send(startup_host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(startup_app.0.hProcess, 4000), WAIT_OBJECT_0);
 
@@ -4093,6 +4115,7 @@ fn qq_ime_focus_activation_and_unpark_order() {
         // 模拟真实 Chromium/QQ NT：焦点停留在 Chrome_WidgetWin_1 本体，且仅顶层窗口处理 WM_ACTIVATE。
         send(q, MOCK_CHROMIUM_MODE, 1, 0);
 
+        write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
         wait_for("host discovered wx and qq", || {
@@ -4340,5 +4363,172 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
         drop(wx2_proc);
         let _ = fs::remove_file(config);
         println!("PASS: stage7 --updated-from wait & .old cleanup, strict --reattach triplet, auto_check_update toggle");
+    });
+}
+
+#[test]
+fn startup_auto_attach_policy_and_boundaries() {
+    test_desktop("startup-auto-attach", |exe, mock, label| unsafe {
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let qq_proc = spawn(&qq, "--exact mock_qq", label);
+        let mut q = null_mut();
+        let mut q_extra = null_mut();
+        wait_for("QQ ready for auto_attach test", || {
+            q = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            q_extra = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            !q.is_null() && !q_extra.is_null()
+        });
+        ShowWindowAsync(q_extra, SW_HIDE);
+        wait_for("extra QQ hidden", || IsWindowVisible(q_extra) == 0);
+        // 启用 Chromium TSF 模拟并先让 QQ 失活，验证启动可见后自动接入触发顶层 TSF 激活补丁。
+        send(q, MOCK_CHROMIUM_MODE, 1, 0);
+        SetForegroundWindow(wx1);
+        wait_for("QQ deactivated before launch", || {
+            send(q, MOCK_IME_DIAG, 0, 0) == 0
+        });
+
+        let config = exe.with_extension("json");
+        let _ = fs::remove_file(&config);
+
+        // 1) 无配置（默认开启）手动打开：已有微信 + QQ 一次性自动接入，且 QQ 顶层 TSF 激活生效；
+        //    之后运行中再新开独立微信 + 手动弹出已接入微信，超过一个扫描周期仍保持独立不被吸回。
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("default auto-attach docks existing wx1 and qq", || {
+            IsWindowVisible(host) != 0
+                && list_count(host) == 2
+                && GetAncestor(wx1, GA_ROOT) == host
+                && GetAncestor(q, GA_ROOT) == host
+        });
+        assert_eq!(
+            send(q, MOCK_IME_DIAG, 0, 0),
+            1,
+            "startup auto-attach after ShowWindow must activate QQ top-level TSF"
+        );
+        assert_eq!(
+            send(q, MOCK_IME_DIAG, 1, 0),
+            0,
+            "QQ must never receive bad WM_ACTIVATE while unfocused"
+        );
+
+        let wx1_idx = (0..2)
+            .find(|&i| send(host, QUERY_STATE, 7, i as isize) == wx1 as usize)
+            .unwrap();
+        send(host, WM_APP + 4, wx1_idx, 0);
+        send(host, WM_COMMAND, 108, 0);
+        wait_for("wx1 manually detached", || GetParent(wx1).is_null());
+
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+        thread::sleep(Duration::from_millis(2300));
+        wait_for("new wx2 discovered on periodic scan", || {
+            list_count(host) == 3
+        });
+        assert!(
+            GetParent(wx1).is_null(),
+            "manually detached wx1 must not be re-attached by periodic scan"
+        );
+        assert!(
+            GetParent(wx2).is_null(),
+            "newly opened wx2 must stay independent after startup"
+        );
+        assert_eq!(
+            GetAncestor(q, GA_ROOT),
+            host,
+            "QQ should stay attached"
+        );
+
+        // 2) 设置弹窗点击开关 22 直接关闭（无二次确认弹窗）并持久化 auto_attach_authorized: false。
+        PostMessageW(host, WM_COMMAND, 104, 0);
+        let mut set_dlg = null_mut();
+        wait_for("settings dialog opened", || {
+            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
+        });
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let toggle_lp = (((px(313) as u16) as isize) << 16) | ((px(380) as u16) as isize);
+        send(set_dlg, WM_LBUTTONUP, 0, toggle_lp);
+        assert!(
+            FindWindowW(w!("FocusWindow.Confirm"), null()).is_null(),
+            "ToggleAutoAttach must not show confirm dialog"
+        );
+        wait_for("auto_attach_authorized persisted false", || {
+            fs::read_to_string(&config)
+                .ok()
+                .is_some_and(|s| s.contains("\"auto_attach_authorized\": false"))
+        });
+        send(set_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("settings dialog closed", || IsWindow(set_dlg) == 0);
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        assert!(GetParent(q).is_null());
+
+        // 3) 显式 auto_attach_authorized: false：手动打开与 --startup 均仅发现不接入。
+        for (tag, args) in [("manual-off", ""), ("startup-off", "--startup")] {
+            let p = spawn(exe, args, label);
+            let h = find(&p, w!("FocusWindow.Host"));
+            wait_for(tag, || list_count(h) == 3);
+            thread::sleep(Duration::from_millis(350));
+            assert!(
+                GetParent(wx1).is_null() && GetParent(wx2).is_null() && GetParent(q).is_null(),
+                "{tag}: explicit false must only discover without attaching"
+            );
+            send(h, WM_COMMAND, 202, 0);
+            assert_eq!(WaitForSingleObject(p.0.hProcess, 4000), WAIT_OBJECT_0);
+        }
+
+        // 4) 无配置（默认开启）下携带 --updated-from + --reattach：仅精确恢复 wx1，绝不吸取 wx2 与 q。
+        let _ = fs::remove_file(&config);
+        let mut start = FILETIME::default();
+        assert_ne!(
+            GetProcessTimes(
+                wx1_proc.0.hProcess,
+                &mut start,
+                &mut FILETIME::default(),
+                &mut FILETIME::default(),
+                &mut FILETIME::default(),
+            ),
+            0
+        );
+        let wx1_start = ((start.dwHighDateTime as u64) << 32) | start.dwLowDateTime as u64;
+        let wx1_pid = wx1_proc.0.dwProcessId;
+        let prev_app = spawn(exe, "", label);
+        let prev_host = find(&prev_app, w!("FocusWindow.Host"));
+        wait_for("prev host visible before simulated update", || {
+            IsWindowVisible(prev_host) != 0 && GetAncestor(wx1, GA_ROOT) == prev_host
+        });
+        let prev_pid = prev_app.0.dwProcessId;
+        PostMessageW(prev_host, WM_COMMAND, 202, 0);
+        let upd_args = format!(
+            "--updated-from {prev_pid} --reattach {}:{wx1_pid}:{wx1_start}",
+            wx1 as usize
+        );
+        let upd_app = spawn(exe, &upd_args, label);
+        assert_eq!(WaitForSingleObject(prev_app.0.hProcess, 5000), WAIT_OBJECT_0);
+        let upd_host = find(&upd_app, w!("FocusWindow.Host"));
+        wait_for("updated host reattaches wx1 only", || {
+            IsWindowVisible(upd_host) != 0
+                && list_count(upd_host) == 3
+                && GetAncestor(wx1, GA_ROOT) == upd_host
+        });
+        thread::sleep(Duration::from_millis(2200));
+        assert!(
+            GetParent(wx2).is_null() && GetParent(q).is_null(),
+            "updated restart must not auto-attach windows outside --reattach"
+        );
+        send(upd_host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(upd_app.0.hProcess, 4000), WAIT_OBJECT_0);
+        assert!(GetParent(wx1).is_null());
+
+        drop(qq_proc);
+        drop(wx1_proc);
+        drop(wx2_proc);
+        fs::remove_file(qq).unwrap();
+        let _ = fs::remove_file(config);
+        println!("PASS: startup auto-attach default on (with QQ TSF), one-shot boundary, direct toggle, explicit false, and --updated-from isolation");
     });
 }

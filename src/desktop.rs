@@ -98,6 +98,9 @@ fn file() -> io::Result<PathBuf> {
 }
 
 impl Settings {
+    pub fn auto_attach_enabled(&self) -> bool {
+        self.auto_attach_authorized != Some(false)
+    }
     pub fn load() -> io::Result<Self> {
         match fs::read(file()?) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
@@ -664,4 +667,29 @@ fn legacy_settings_json_preserves_long_notes_and_falls_back_unknown_theme() {
     );
     let disabled: Settings = serde_json::from_str(r#"{"auto_check_update": false}"#).unwrap();
     assert!(!disabled.auto_check_update);
+}
+
+#[test]
+fn auto_attach_enabled_defaults_true_and_respects_explicit_false() {
+    let mut s = Settings::default();
+    assert_eq!(s.auto_attach_authorized, None);
+    assert!(s.auto_attach_enabled());
+
+    s.auto_attach_authorized = Some(true);
+    assert!(s.auto_attach_enabled());
+
+    s.auto_attach_authorized = Some(false);
+    assert!(!s.auto_attach_enabled());
+
+    let legacy: Settings = serde_json::from_str(r#"{"theme": 206}"#).unwrap();
+    assert_eq!(legacy.auto_attach_authorized, None);
+    assert!(legacy.auto_attach_enabled());
+
+    let enabled: Settings =
+        serde_json::from_str(r#"{"auto_attach_authorized": true}"#).unwrap();
+    assert!(enabled.auto_attach_enabled());
+
+    let disabled: Settings =
+        serde_json::from_str(r#"{"auto_attach_authorized": false}"#).unwrap();
+    assert!(!disabled.auto_attach_enabled());
 }
