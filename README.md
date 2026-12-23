@@ -2,6 +2,8 @@
 
 Windows 11 x64 微信与 QQ 窗口管理器（Orbit 灵动悬浮布局）。使用 Rust、Win32、Direct2D 和 DirectWrite，单 EXE 静态 CRT 发布，可直接复制到任意可写目录运行，无需安装 .NET 或网页运行时。
 
+![Focus Window 实机界面预览](assets/preview.png)
+
 ## 首次使用
 
 1. 先从其他窗口管理器弹出要接入的窗口。切换 Focus Window 版本时，请从托盘或设置中退出旧版，同时只能运行一个实例。
@@ -54,3 +56,7 @@ Copy-Item -LiteralPath target\release\FocusWindow.exe -Destination dist\FocusWin
 ```
 
 测试需要交互式 Windows 会话，全部窗口回归均在独立隔离桌面使用模拟微信/QQ 客户端运行（覆盖双微信 + 单 QQ 混合接入、无标题栏布局、八向缩放、悬浮栏与键盘交互、432/400 DIP 弹窗并发安全、未读筛选与跨账号遍历、断屏工作区恢复与退出释放），不接管真实私人账号。可通过 `MOW_TEST_FRAMES=<dir>` 导出运行期真实窗口与弹层截图。
+
+## 致谢与社区
+
+项目开源发布与交流认可 [LINUX DO](https://linux.do) 社区。
