@@ -57,10 +57,10 @@ public final class WindowCoordinator: ObservableObject {
     private var workspaceObservers: [NSObjectProtocol] = []
 
     public init(
-        bridge: AccessibilityBridge = AccessibilityBridge(),
+        bridge: AccessibilityBridge? = nil,
         settingsStore: SettingsStore = SettingsStore()
     ) {
-        self.bridge = bridge
+        self.bridge = bridge ?? AccessibilityBridge()
         self.settingsStore = settingsStore
         let loaded = settingsStore.load()
         self.settings = loaded

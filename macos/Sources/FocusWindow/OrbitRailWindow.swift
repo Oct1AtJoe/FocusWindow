@@ -76,7 +76,7 @@ public final class OrbitRailWindowController: NSObject, NSWindowDelegate {
         if #available(macOS 14.0, *) {
             NSApp.activate()
         } else {
-            NSApp.activate(options: [.activateIgnoringOtherApps])
+            NSApp.activate(ignoringOtherApps: true)
         }
         window.makeKeyAndOrderFront(nil)
     }
@@ -159,7 +159,7 @@ public final class OrbitRailWindowController: NSObject, NSWindowDelegate {
         if #available(macOS 14.0, *) {
             NSApp.activate()
         } else {
-            NSApp.activate(options: [.activateIgnoringOtherApps])
+            NSApp.activate(ignoringOtherApps: true)
         }
         self.modalWindow = panel
     }
@@ -168,28 +168,28 @@ public final class OrbitRailWindowController: NSObject, NSWindowDelegate {
 
     private func installKeyboardMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self else { return event }
-                return self.handleLocalKeyEvent(event)
+            let consumed = MainActor.assumeIsolated {
+                self?.handleLocalKeyEvent(event) ?? false
             }
+            return consumed ? nil : event
         }
     }
 
-    private func handleLocalKeyEvent(_ event: NSEvent) -> NSEvent? {
+    private func handleLocalKeyEvent(_ event: NSEvent) -> Bool {
         if event.keyCode == 53 { // Esc
             if coordinator.activeSheet != nil {
                 coordinator.activeSheet = nil
-                return nil
+                return true
             }
-            return event
+            return false
         }
 
         // 文本输入中不抢占快捷键。
         if NSApp.keyWindow?.firstResponder is NSTextView {
-            return event
+            return false
         }
         guard NSApp.keyWindow === window else {
-            return event
+            return false
         }
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -197,35 +197,35 @@ public final class OrbitRailWindowController: NSObject, NSWindowDelegate {
 
         if flags == .option && chars == "b" {
             coordinator.toggleCollapsed()
-            return nil
+            return true
         }
         if flags == .option && chars == "u" {
             coordinator.toggleOnlyUnread()
-            return nil
+            return true
         }
         if flags == .option && event.keyCode == 125 { // Option + Down
             coordinator.jumpToNextUnread()
-            return nil
+            return true
         }
         if (flags == .command && chars == "r") || event.keyCode == 96 { // Cmd+R or F5
             coordinator.refreshDiscovery(autoAttachIfAuthorized: false)
             coordinator.showBanner("已刷新窗口列表")
-            return nil
+            return true
         }
         if event.keyCode == 120 { // F2
             if let activeID = coordinator.activeWindowID {
                 coordinator.activeSheet = .editAccount(windowID: activeID)
-                return nil
+                return true
             }
         }
         if flags == .command && event.keyCode == 126 { // Cmd + Up
             coordinator.moveActiveWindow(delta: -1)
-            return nil
+            return true
         }
         if flags == .command && event.keyCode == 125 { // Cmd + Down
             coordinator.moveActiveWindow(delta: 1)
-            return nil
+            return true
         }
-        return event
+        return false
     }
 }
