@@ -41,6 +41,9 @@ const MOCK_NCHITTEST_COUNT: u32 = WM_APP + 13;
 const MOCK_CHROMIUM_MODE: u32 = WM_APP + 14;
 const MOCK_IME_DIAG: u32 = WM_APP + 15;
 
+#[path = "desktop/wechat_size.rs"]
+mod wechat_size;
+
 unsafe extern "system" fn mock_list_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     if m == WM_COMMAND {
         let id = wp & 0xffff;
@@ -193,6 +196,10 @@ unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -
 
 unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     match m {
+        WM_SIZE if !GetPropW(w, w!("MOW_SIZE_TEST")).is_null() => {
+            wechat_size::on_size(w, wp, lp);
+            DefWindowProcW(w, m, wp, lp)
+        }
         WM_ACTIVATE => {
             let active = (wp as u16) != (WA_INACTIVE as u16);
             let state = if active { 2usize } else { 1usize };

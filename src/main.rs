@@ -1175,6 +1175,12 @@ impl App {
                 c.fit_child();
             }
         }
+        // 只在延迟贴合结束后检查当前微信，不干扰后台窗口或拖动过程。
+        if self.client_drag.is_none() {
+            if let Some(c) = self.current() {
+                c.check_wechat_size(self.host);
+            }
+        }
         self.probe_accounts();
     }
 

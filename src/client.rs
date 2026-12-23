@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 
+mod wechat_size;
+
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static FOCUS_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
@@ -209,6 +211,7 @@ pub struct Embedded {
     style: u32,
     exstyle: u32,
     last_screen_pos: Cell<Option<(i32, i32)>>,
+    last_size_hint: Cell<Option<(HWND, isize)>>,
 }
 
 fn parse_title(kind: Kind, s: &str) -> Option<u32> {
@@ -700,6 +703,7 @@ impl Client {
             style,
             exstyle,
             last_screen_pos: Cell::new(None),
+            last_size_hint: Cell::new(None),
         };
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as _,
