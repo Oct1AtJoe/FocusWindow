@@ -68,6 +68,26 @@ pub fn validate_note(original: &str, candidate: &str) -> std::result::Result<Str
     Ok(trimmed.to_owned())
 }
 
+fn initial_edit_text(original: &str, display_name: &str) -> String {
+    if original.is_empty() {
+        display_name.to_owned()
+    } else {
+        original.to_owned()
+    }
+}
+
+fn resolve_note(
+    original: &str,
+    display_name: &str,
+    candidate: &str,
+) -> std::result::Result<String, &'static str> {
+    // 未自定义备注时回填展示名；若未改文字仅改色调/标识，继续跟随默认编号而非固化。
+    if original.is_empty() && candidate.trim() == display_name {
+        return Ok(String::new());
+    }
+    validate_note(original, candidate)
+}
+
 // 内嵌应用图标（原型本身为 PNG，来自 docs/ui-design/assets）；微信与 QQ 图标改由 Direct2D 原生矢量精确绘制原型 SVG。
 const ICON_APP_PNG: &[u8] = include_bytes!("assets/focus-window.png");
 
@@ -1151,6 +1171,179 @@ pub unsafe fn apply_rounded_window(w: HWND, dark: bool, _p: Palette) {
     DwmSetWindowAttribute(w, 33, (&corner as *const i32).cast(), 4);
     let border = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE，禁止深色模式白边
     DwmSetWindowAttribute(w, 34, (&border as *const u32).cast(), 4);
+}
+
+// =========================================================================
+// 统一模态遮罩：覆盖主窗，随弹窗创建/销毁；嵌套弹窗复用外层遮罩不叠加。
+// =========================================================================
+thread_local! {
+    static ACTIVE_SCRIM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn scrim_alpha(dark: bool) -> u8 {
+    if dark { 0x7A } else { 0x47 }
+}
+
+struct ScrimState {
+    dlg: HWND,
+    pressed: bool,
+}
+
+pub(crate) struct Scrim {
+    hwnd: HWND,
+    state: Option<Box<ScrimState>>,
+}
+
+unsafe extern "system" fn scrim_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut ScrimState;
+    if ptr.is_null() {
+        return DefWindowProcW(w, m, wp, lp);
+    }
+    let st = &mut *ptr;
+    match m {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+        WM_LBUTTONDOWN => {
+            st.pressed = true;
+            SetCapture(w);
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            if st.pressed {
+                st.pressed = false;
+                ReleaseCapture();
+                let mut cr = RECT::default();
+                GetClientRect(w, &mut cr);
+                let pt = POINT {
+                    x: (lp & 0xffff) as i16 as i32,
+                    y: ((lp >> 16) & 0xffff) as i16 as i32,
+                };
+                if PtInRect(&cr, pt) != 0
+                    && !st.dlg.is_null()
+                    && IsWindow(st.dlg) != 0
+                    && IsWindowEnabled(st.dlg) != 0
+                {
+                    PostMessageW(st.dlg, WM_CLOSE, 0, 0);
+                }
+            }
+            return 0;
+        }
+        WM_CAPTURECHANGED => {
+            st.pressed = false;
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(w, m, wp, lp)
+}
+
+impl Scrim {
+    pub(crate) fn none() -> Self {
+        Self {
+            hwnd: null_mut(),
+            state: None,
+        }
+    }
+
+    pub(crate) unsafe fn create(host: HWND, dlg: HWND, dark: bool) -> Self {
+        // 嵌套弹窗（如设置里的确认框）复用外层遮罩，绝不叠第二层。
+        if ACTIVE_SCRIM.with(|c| c.get()) != 0 {
+            return Self::none();
+        }
+        let module = GetModuleHandleW(null());
+        let cls = w!("FocusWindow.Scrim");
+        let wc = WNDCLASSW {
+            hInstance: module,
+            lpfnWndProc: Some(scrim_proc),
+            lpszClassName: cls,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: GetStockObject(BLACK_BRUSH) as HBRUSH,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let mut r = RECT::default();
+        GetWindowRect(host, &mut r);
+        let zoomed = IsZoomed(host) != 0;
+        if zoomed {
+            // 最大化时主窗含隐形缩放边框，改用显示器工作区，避免溢出副屏/任务栏。
+            let mon = MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !mon.is_null() && GetMonitorInfoW(mon, &mut info) != 0 {
+                r = info.rcWork;
+            }
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            cls,
+            w!(""),
+            WS_POPUP,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            host,
+            null_mut(),
+            module,
+            null(),
+        );
+        if hwnd.is_null() {
+            return Self::none();
+        }
+        SetLayeredWindowAttributes(hwnd, 0, scrim_alpha(dark), LWA_ALPHA);
+        if !zoomed {
+            apply_rounded_window(hwnd, dark, palette(dark));
+        }
+        let mut state = Box::new(ScrimState {
+            dlg,
+            pressed: false,
+        });
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut ScrimState) as isize);
+        ACTIVE_SCRIM.with(|c| c.set(1));
+        Self {
+            hwnd,
+            state: Some(state),
+        }
+    }
+
+    pub(crate) unsafe fn show(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        SetWindowPos(
+            self.hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+    }
+
+    pub(crate) unsafe fn set_dark(&mut self, dark: bool) {
+        if !self.hwnd.is_null() {
+            SetLayeredWindowAttributes(self.hwnd, 0, scrim_alpha(dark), LWA_ALPHA);
+        }
+    }
+}
+
+impl Drop for Scrim {
+    fn drop(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            if IsWindow(self.hwnd) != 0 {
+                DestroyWindow(self.hwnd);
+            }
+        }
+        self.state = None;
+        ACTIVE_SCRIM.with(|c| c.set(0));
+    }
 }
 
 fn color_a(value: u32, a: f32) -> D2D1_COLOR_F {
@@ -4063,6 +4256,7 @@ const EM_SETSEL_MSG: u32 = 0x00B1;
 struct EditState {
     dark: bool,
     original_note: String,
+    display_name: String,
     value: String,
     tone: usize,
     mode: desktop::BadgeMode,
@@ -4240,7 +4434,7 @@ unsafe fn commit_edit(w: HWND, st: &mut EditState) {
     let mut buf = [0u16; 129];
     let n = GetWindowTextW(st.edit, buf.as_mut_ptr(), 129);
     let raw = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-    match validate_note(&st.original_note, &raw) {
+    match resolve_note(&st.original_note, &st.display_name, &raw) {
         Ok(valid) => {
             st.value = valid;
             st.error = None;
@@ -4457,6 +4651,7 @@ unsafe extern "system" fn edit_dlg_proc(w: HWND, m: u32, wp: usize, lp: isize) -
 pub unsafe fn show_edit_account(
     host: HWND,
     value: &str,
+    display_name: &str,
     tone: usize,
     mode: desktop::BadgeMode,
     has_account_avatar: bool,
@@ -4513,6 +4708,7 @@ pub unsafe fn show_edit_account(
     let mut state = EditState {
         dark,
         original_note: value.to_owned(),
+        display_name: display_name.to_owned(),
         value: value.to_owned(),
         tone: tone % TONES.len(),
         mode,
@@ -4546,10 +4742,11 @@ pub unsafe fn show_edit_account(
     if dlg.is_null() {
         return None;
     }
+    let edit_text = initial_edit_text(value, display_name);
     let edit = CreateWindowExW(
         0,
         w!("EDIT"),
-        wide(value).as_ptr(),
+        wide(&edit_text).as_ptr(),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
         px(36),
         px(99),
@@ -4567,7 +4764,9 @@ pub unsafe fn show_edit_account(
     SetWindowSubclass(edit, Some(edit_input_proc), 1, 0);
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut state as *mut EditState) as isize);
     apply_rounded_window(dlg, dark, p);
+    let scrim = Scrim::create(host, dlg, dark);
     EnableWindow(host, 0);
+    scrim.show();
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(edit);
@@ -4581,6 +4780,7 @@ pub unsafe fn show_edit_account(
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         DestroyWindow(dlg);
     }
+    drop(scrim);
     SetForegroundWindow(host);
     state.accepted.then(|| EditResult {
         note: std::mem::take(&mut state.value),
@@ -4601,6 +4801,14 @@ fn note_validation_rules() {
     );
     // 新输入超 16 单元拒绝
     assert!(validate_note("旧名", "一二三四五六七八九十一二三四五六七").is_err());
+    assert_eq!(initial_edit_text("", "微信 1"), "微信 1");
+    assert_eq!(initial_edit_text("工作微信", "微信 1"), "工作微信");
+    // 回填展示名未改文字时保存不固化，继续跟随默认编号
+    assert_eq!(resolve_note("", "微信 1", "微信 1").unwrap(), "");
+    assert_eq!(resolve_note("", "微信 1", " 微信 1 ").unwrap(), "");
+    assert_eq!(resolve_note("", "微信 1", "工作微信").unwrap(), "工作微信");
+    assert!(resolve_note("", "微信 1", "").is_err());
+    assert_eq!(resolve_note("工作微信", "微信 1", "工作微信").unwrap(), "工作微信");
     // 旧的长备注未改动时保留允许，不静默截断
     assert_eq!(note_initial("Oct1AtJoe"), "O");
     assert_eq!(note_initial("工作微信"), "工");

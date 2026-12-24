@@ -739,13 +739,14 @@ pub unsafe fn pick_avatar_file(owner: HWND) -> Option<String> {
 pub unsafe fn rename(
     host: HWND,
     value: &str,
+    display_name: &str,
     tone: usize,
     mode: BadgeMode,
     has_account_avatar: bool,
     avatar_path: Option<&str>,
     dark: bool,
 ) -> Option<ui::EditResult> {
-    ui::show_edit_account(host, value, tone, mode, has_account_avatar, avatar_path, dark)
+    ui::show_edit_account(host, value, display_name, tone, mode, has_account_avatar, avatar_path, dark)
 }
 
 #[test]

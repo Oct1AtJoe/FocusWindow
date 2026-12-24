@@ -280,7 +280,9 @@ pub unsafe fn show_confirm(
     }
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut state as *mut ConfirmState) as isize);
     apply_rounded_window(dlg, dark, palette(dark));
+    let scrim = ui::Scrim::create(owner, dlg, dark);
     EnableWindow(owner, 0);
+    scrim.show();
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
@@ -294,6 +296,7 @@ pub unsafe fn show_confirm(
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         DestroyWindow(dlg);
     }
+    drop(scrim);
     SetForegroundWindow(owner);
     state.accepted
 }
@@ -307,6 +310,7 @@ struct SettingsState<'a> {
     done: bool,
     next: Option<SettingsAction>,
     canvas: Canvas,
+    scrim: ui::Scrim,
     on_action: &'a mut dyn FnMut(HWND, SettingsAction) -> SettingsSnap,
 }
 
@@ -657,6 +661,7 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
         ui::DIALOG_REFRESH => {
             st.snap = (st.on_action)(w, SettingsAction::Refresh);
             apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
+            st.scrim.set_dark(st.snap.dark);
             if matches!(st.snap.update, updater::UpdateView::Applying { .. }) {
                 st.done = true;
                 PostMessageW(w, WM_NULL, 0, 0);
@@ -710,16 +715,19 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
                 10 => {
                     st.snap = (st.on_action)(w, SettingsAction::SetTheme(desktop::SYSTEM));
                     apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
+                    st.scrim.set_dark(st.snap.dark);
                     InvalidateRect(w, null(), 0);
                 }
                 11 => {
                     st.snap = (st.on_action)(w, SettingsAction::SetTheme(desktop::LIGHT));
                     apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
+                    st.scrim.set_dark(st.snap.dark);
                     InvalidateRect(w, null(), 0);
                 }
                 12 => {
                     st.snap = (st.on_action)(w, SettingsAction::SetTheme(desktop::DARK));
                     apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
+                    st.scrim.set_dark(st.snap.dark);
                     InvalidateRect(w, null(), 0);
                 }
                 20 => {
@@ -821,6 +829,7 @@ pub unsafe fn show_settings(
         done: false,
         next: None,
         canvas,
+        scrim: ui::Scrim::none(),
         on_action,
     };
     let dlg = CreateWindowExW(
@@ -843,7 +852,9 @@ pub unsafe fn show_settings(
     on_hwnd(dlg);
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut state as *mut SettingsState<'_>) as isize);
     apply_rounded_window(dlg, dark, palette(dark));
+    state.scrim = ui::Scrim::create(host, dlg, dark);
     EnableWindow(host, 0);
+    state.scrim.show();
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
@@ -857,6 +868,7 @@ pub unsafe fn show_settings(
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         DestroyWindow(dlg);
     }
+    state.scrim = ui::Scrim::none();
     SetForegroundWindow(host);
     state.next
 }
@@ -1237,7 +1249,9 @@ pub unsafe fn show_manage(
     on_open(dlg);
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut state as *mut ManageState<'_>) as isize);
     apply_rounded_window(dlg, dark, palette(dark));
+    let scrim = ui::Scrim::create(host, dlg, dark);
     EnableWindow(host, 0);
+    scrim.show();
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
@@ -1251,6 +1265,7 @@ pub unsafe fn show_manage(
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         DestroyWindow(dlg);
     }
+    drop(scrim);
     SetForegroundWindow(host);
     state.next
 }
@@ -1540,7 +1555,9 @@ pub unsafe fn show_add(
     on_open(dlg);
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut state as *mut AddState<'_>) as isize);
     apply_rounded_window(dlg, dark, palette(dark));
+    let scrim = ui::Scrim::create(host, dlg, dark);
     EnableWindow(host, 0);
+    scrim.show();
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
@@ -1554,6 +1571,7 @@ pub unsafe fn show_add(
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         DestroyWindow(dlg);
     }
+    drop(scrim);
     SetForegroundWindow(host);
 }
 
@@ -1751,7 +1769,9 @@ pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
     }
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut state as *mut ShortcutsState) as isize);
     apply_rounded_window(dlg, dark, palette(dark));
+    let scrim = ui::Scrim::create(host, dlg, dark);
     EnableWindow(host, 0);
+    scrim.show();
     ShowWindow(dlg, SW_SHOW);
     SetForegroundWindow(dlg);
     SetFocus(dlg);
@@ -1765,6 +1785,7 @@ pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
         SetWindowLongPtrW(dlg, GWLP_USERDATA, 0);
         DestroyWindow(dlg);
     }
+    drop(scrim);
     SetForegroundWindow(host);
     state.back_to_settings
 }
