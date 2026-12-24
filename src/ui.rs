@@ -1378,6 +1378,18 @@ pub struct HostView {
     pub text_alpha: f32,
     pub reduced_motion: bool,
     pub update_available: bool,
+    pub qq_classic_count: usize,
+}
+
+pub(crate) const QQ_CLASSIC_HINT_LINE2: &str =
+    "在 QQ 设置→通用→界面模式 切为「效率模式」后刷新";
+
+pub(crate) fn qq_classic_hint_line1(count: usize) -> String {
+    format!("检测到 {count} 个 QQ 经典模式窗口（暂不支持嵌入）")
+}
+
+pub(crate) fn qq_classic_toast_text(count: usize) -> String {
+    format!("检测到 {count} 个 QQ 经典模式窗口，请在 QQ 切换为「效率模式」后刷新")
 }
 
 // 字体索引常量
@@ -2152,6 +2164,36 @@ impl Canvas {
         rt.DrawLine(p0, p1, &cache.brush, width, None);
     }
 
+    pub(crate) unsafe fn draw_qq_classic_banner(&self, box_: [f32; 4], count: usize, p: Palette) {
+        let [x, y, w, h] = box_;
+        if count == 0 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let (bg, border, title_fg, body_fg) = if p.high_contrast {
+            (p.muted, p.accent, p.ink, p.minor)
+        } else if p.dark {
+            (0x2F291D, 0x5C4B28, 0xF5C97B, 0xD8CCB5)
+        } else {
+            (0xFFF8EB, 0xE6CFA1, 0x8A5300, 0x5E4B2C)
+        };
+        self.fill(box_, 12.0, bg);
+        self.stroke(
+            [x + 0.5, y + 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0)],
+            11.5,
+            1.0,
+            border,
+        );
+        let tw = (w - 20.0).max(0.0);
+        let line1 = qq_classic_hint_line1(count);
+        self.text(&line1, [x + 10.0, y + 7.0, tw, 18.0], F_SUB, title_fg);
+        self.text(
+            QQ_CLASSIC_HINT_LINE2,
+            [x + 10.0, y + 27.0, tw, 18.0],
+            F_SUB,
+            body_fg,
+        );
+    }
+
     pub(crate) unsafe fn dot(&self, cx: f32, cy: f32, radius: f32, rgb: u32) {
         self.fill(
             [cx - radius, cy - radius, radius * 2.0, radius * 2.0],
@@ -2525,6 +2567,12 @@ impl Canvas {
                     if v.keyboard_focus && v.focus == Hit::HeroSecondary {
                         self.stroke([btn[0] - 2.0, btn[1] - 2.0, btn[2] + 4.0, btn[3] + 4.0], 21.0, 2.0, p.focus);
                     }
+                }
+                if v.qq_classic_count > 0 {
+                    let bw = (gw - 48.0).min(388.0).max(0.0);
+                    let bh = 52.0;
+                    let by = (cy + 134.0).min(l.h_dip - bh - 12.0).max(cy + 122.0);
+                    self.draw_qq_classic_banner([cx - bw / 2.0, by, bw, bh], v.qq_classic_count, p);
                 }
             }
         }
@@ -5081,5 +5129,20 @@ fn dcomp_font_and_fallback_contracts() {
         } else {
             println!("SKIP: non-Default desktop ({desk:?}), fallback verified");
         }
+    }
+}
+
+#[test]
+fn qq_classic_hint_fits_dialog_and_toast_width() {
+    unsafe {
+        let canvas = Canvas::new().expect("Canvas::new");
+        let w1 = canvas.measure_text(&qq_classic_hint_line1(99), F_SUB);
+        let w2 = canvas.measure_text(QQ_CLASSIC_HINT_LINE2, F_SUB);
+        let wt = canvas.measure_text(&qq_classic_toast_text(99), F_BTN);
+        // 400 DIP 弹窗卡片宽 352，左右内边距各 10 -> 文本区 332 DIP
+        assert!(w1 <= 324.0, "line1 too wide for 400 DIP dialog: {w1}");
+        assert!(w2 <= 324.0, "line2 too wide for 400 DIP dialog: {w2}");
+        // Toast 最大宽 520 DIP，左右内边距共 40 -> 文本区 480 DIP
+        assert!(wt <= 480.0, "toast too wide: {wt}");
     }
 }

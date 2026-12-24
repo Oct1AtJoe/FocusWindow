@@ -51,6 +51,8 @@ const MOCK_TRAY_HIDE_MODE: u32 = WM_APP + 20;
 const MOCK_TRAY_RESUME: u32 = WM_APP + 21;
 const MOCK_VIS_STATS: u32 = WM_APP + 22;
 const MOCK_BLOCK_PRINT: u32 = WM_APP + 23;
+const MOCK_QQ_MODE: u32 = WM_APP + 24;
+const MOCK_PAINT_INFO: u32 = WM_APP + 25;
 
 unsafe fn maybe_block_print(root: HWND) {
     let mode = GetPropW(root, w!("MOW_BLOCK_PRINT")) as usize;
@@ -571,6 +573,8 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             0
         }
         WM_PAINT => {
+            let cnt = (GetPropW(w, w!("MOW_PAINT_CNT")) as usize).saturating_add(1);
+            SetPropW(w, w!("MOW_PAINT_CNT"), cnt as HANDLE);
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
             SendMessageW(w, WM_PRINTCLIENT, dc as usize, 0);
@@ -1058,6 +1062,30 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             }
             _ => 0,
         },
+        MOCK_QQ_MODE => {
+            let cur = GetWindowLongW(w, GWL_STYLE) as u32;
+            let dpi = GetDpiForWindow(w).max(96) as i32;
+            let (w_dip, h_dip) = if wp == 0 { (400, 640) } else { (860, 620) };
+            let (cw, ch) = (w_dip * dpi / 96, h_dip * dpi / 96);
+            if wp == 0 {
+                // 模拟已嵌入 QQ 原地切到经典模式：丢失 WS_MAXIMIZEBOX 并收窄到 400 DIP（保留 WS_CHILD）。
+                let classic = (cur & !WS_MAXIMIZEBOX) | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+                SetWindowLongW(w, GWL_STYLE, classic as i32);
+            } else {
+                // 切回效率模式：恢复顶层 WS_OVERLAPPEDWINDOW 风格与 WS_MAXIMIZEBOX。
+                let eff = (cur | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_CAPTION) & !WS_CHILD;
+                SetWindowLongW(w, GWL_STYLE, eff as i32);
+            }
+            SetWindowPos(w, null_mut(), 0, 0, cw, ch, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            0
+        }
+        MOCK_PAINT_INFO => match wp {
+            0 => GetPropW(w, w!("MOW_PAINT_CNT")) as isize,
+            _ => {
+                RemovePropW(w, w!("MOW_PAINT_CNT"));
+                0
+            }
+        },
         MOCK_BLOCK_PRINT => {
             SetPropW(w, w!("MOW_BLOCK_PRINT"), wp as HANDLE);
             0
@@ -1226,6 +1254,82 @@ fn mock_qq() {
             }
             if width == 920 {
                 ShowWindow(w, SW_MINIMIZE);
+            }
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[test]
+fn mock_qq_classic() {
+    if std::env::current_exe().unwrap().file_name().unwrap() != "QQ.exe" {
+        return;
+    }
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        let inst = GetModuleHandleW(null());
+        let class = w!("Chrome_WidgetWin_1");
+        let renderer = w!("Chrome_RenderWidgetHostHWND");
+        for name in [class, renderer] {
+            assert_ne!(
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(if name == class {
+                        mock_proc
+                    } else {
+                        DefWindowProcW
+                    }),
+                    hInstance: inst,
+                    lpszClassName: name,
+                    ..Default::default()
+                }),
+                0
+            );
+        }
+        let dpi = GetDpiForSystem() as i32;
+        // 复现真机 Windows 11 QQ NT 经典模式主窗样式（含 WS_THICKFRAME、缺 WS_MAXIMIZEBOX）与 400px 窄宽。
+        let classic_style = 0x14C6_0000u32;
+        for (title, width, height, render) in [
+            (w!("QQ"), 400, 640, true),
+            (w!("设置"), 400, 640, true),
+            (w!("QQ 登录"), 400, 640, true),
+            (w!("QQ"), 220, 500, true),
+            (w!("QQ"), 400, 640, false),
+        ] {
+            let w = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                class,
+                title,
+                classic_style,
+                45,
+                66,
+                width * dpi / 96,
+                height * dpi / 96,
+                null_mut(),
+                null_mut(),
+                inst,
+                null(),
+            );
+            assert!(!w.is_null());
+            if render {
+                assert!(!CreateWindowExW(
+                    0,
+                    renderer,
+                    null(),
+                    WS_CHILD | WS_VISIBLE,
+                    0,
+                    0,
+                    1,
+                    1,
+                    w,
+                    null_mut(),
+                    inst,
+                    null()
+                )
+                .is_null());
             }
         }
         let mut msg = MSG::default();
@@ -8557,5 +8661,403 @@ fn rename_dialog_backfills_display_name_without_fixating() {
         drop(wx_proc);
         let _ = fs::remove_file(config);
         println!("PASS: rename dialog backfills display name, avoids fixating default name, preserves custom note");
+    });
+}
+
+#[test]
+fn qq_classic_mode_ignored_and_guides_user() {
+    test_desktop("qq-classic", |exe, mock, label| unsafe {
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let config = exe.with_file_name("FocusWindow.json");
+        fs::write(&config, r#"{"theme":205}"#).unwrap();
+
+        let qq_proc = spawn(&qq, "--exact mock_qq_classic", label);
+        let mut classic_hwnd = null_mut();
+        wait_for("mock QQ classic main window", || {
+            let mut w = FindWindowExW(null_mut(), null_mut(), w!("Chrome_WidgetWin_1"), w!("QQ"));
+            while !w.is_null() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(w, &mut pid);
+                let mut r = RECT::default();
+                GetWindowRect(w, &mut r);
+                if pid == qq_proc.0.dwProcessId
+                    && !FindWindowExW(w, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null())
+                        .is_null()
+                    && r.right - r.left >= 350
+                {
+                    classic_hwnd = w;
+                    return true;
+                }
+                w = FindWindowExW(null_mut(), w, w!("Chrome_WidgetWin_1"), w!("QQ"));
+            }
+            false
+        });
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("classic QQ detected without entering clients", || {
+            IsWindowVisible(host) != 0 && send(host, QUERY_STATE, 9, 0) == 1
+        });
+        assert_eq!(list_count(host), 0, "classic QQ must not enter client list");
+        assert!(
+            GetParent(classic_hwnd).is_null(),
+            "classic QQ must not be auto-attached"
+        );
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+
+        // 1) 空态浅色主画布截图 + 手动 F5 刷新弹 toast
+        frame(host, "qq_classic_vacant_light");
+        assert_eq!(send(host, QUERY_STATE, 4, 0) & 8, 0, "no toast before manual scan");
+        send(host, WM_KEYDOWN, VK_F5 as usize, 0);
+        let mut toast = null_mut();
+        wait_for("manual F5 scan shows classic QQ toast", || {
+            toast = FindWindowW(w!("FocusWindow.Toast"), w!("提示"));
+            (send(host, QUERY_STATE, 4, 0) & 8) != 0
+                && !toast.is_null()
+                && IsWindowVisible(toast) != 0
+        });
+        frame(toast, "qq_classic_toast_light");
+
+        // 2) 空态下「添加账号」与「窗口管理」弹窗均展示经典模式提示条（浅色）
+        PostMessageW(host, WM_COMMAND, 102, 0);
+        let mut add_dlg = null_mut();
+        wait_for("add dialog light with classic banner", || {
+            add_dlg = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
+            !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
+        });
+        let ar = rect(add_dlg);
+        assert_eq!(ar.right - ar.left, px(400));
+        assert_eq!(ar.bottom - ar.top, px(526));
+        frame(add_dlg, "qq_classic_add_empty_light");
+        send(add_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("add dialog closed", || IsWindow(add_dlg) == 0);
+
+        PostMessageW(host, WM_COMMAND, 114, 0);
+        let mut manage_dlg = null_mut();
+        wait_for("manage dialog light with classic banner", || {
+            manage_dlg = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+            !manage_dlg.is_null() && IsWindowVisible(manage_dlg) != 0
+        });
+        let mr = rect(manage_dlg);
+        assert_eq!(mr.right - mr.left, px(400));
+        assert_eq!(mr.bottom - mr.top, px(520));
+        frame(manage_dlg, "qq_classic_manage_empty_light");
+        send(manage_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("manage dialog closed", || IsWindow(manage_dlg) == 0);
+
+        // 3) 深色主题空态 + 添加账号 + 窗口管理
+        send(host, WM_COMMAND, 206, 0);
+        wait_for("dark theme enabled", || (send(host, QUERY_STATE, 4, 0) & 4) != 0);
+        frame(host, "qq_classic_vacant_dark");
+
+        // 4) 同时存在 3 个独立待接入窗口 + 1 个经典模式 QQ：验证 3 行候选列表排版（深色 & 浅色）
+        let wx1 = spawn(mock, "--exact mock_window", label);
+        let wx2 = spawn(mock, "--exact mock_window", label);
+        let wx3 = spawn(mock, "--exact mock_window", label);
+        let _ = (
+            find(&wx1, w!("Qt51514QWindowIcon")),
+            find(&wx2, w!("Qt51514QWindowIcon")),
+            find(&wx3, w!("Qt51514QWindowIcon")),
+        );
+        wait_for("three independent WeChat candidates discovered", || {
+            list_count(host) == 3 && send(host, QUERY_STATE, 9, 0) == 1
+        });
+        assert!(GetParent(classic_hwnd).is_null());
+
+        PostMessageW(host, WM_COMMAND, 102, 0);
+        wait_for("add dialog dark with 3 rows + classic banner", || {
+            add_dlg = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
+            !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
+        });
+        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(526));
+        frame(add_dlg, "qq_classic_add_3rows_dark");
+        send(add_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("add dialog dark closed", || IsWindow(add_dlg) == 0);
+
+        PostMessageW(host, WM_COMMAND, 114, 0);
+        wait_for("manage dialog dark with 3 rows + classic banner", || {
+            manage_dlg = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+            !manage_dlg.is_null() && IsWindowVisible(manage_dlg) != 0
+        });
+        assert_eq!(rect(manage_dlg).bottom - rect(manage_dlg).top, px(520));
+        frame(manage_dlg, "qq_classic_manage_3rows_dark");
+        send(manage_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("manage dialog dark closed", || IsWindow(manage_dlg) == 0);
+
+        send(host, WM_COMMAND, 205, 0);
+        wait_for("light theme restored", || (send(host, QUERY_STATE, 4, 0) & 4) == 0);
+
+        PostMessageW(host, WM_COMMAND, 102, 0);
+        wait_for("add dialog light with 3 rows + classic banner", || {
+            add_dlg = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
+            !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
+        });
+        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(526));
+        frame(add_dlg, "qq_classic_add_3rows_light");
+
+        // 5) 打开弹窗期间退出经典模式 QQ：自动刷新后提示消失且弹窗高度收缩回 462 DIP
+        drop(qq_proc);
+        wait_for("classic QQ gone and add dialog resized back", || {
+            send(host, QUERY_STATE, 9, 0) == 0
+                && rect(add_dlg).bottom - rect(add_dlg).top == px(462)
+        });
+        send(add_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("add dialog closed after shrink", || IsWindow(add_dlg) == 0);
+
+        // 确认 FocusWindow.json 未被经典模式 QQ 污染
+        let saved_txt = fs::read_to_string(&config).unwrap_or_default();
+        assert!(
+            !saved_txt.contains("qq-"),
+            "FocusWindow.json must not store classic QQ: {saved_txt}"
+        );
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(wx1);
+        drop(wx2);
+        drop(wx3);
+        let _ = fs::remove_file(qq);
+        let _ = fs::remove_file(config);
+        println!("PASS: QQ classic mode ignored by discover/auto-attach, guides shown & live-synced");
+    });
+}
+
+#[test]
+fn mock_qq_single() {
+    if std::env::current_exe().unwrap().file_name().unwrap() != "QQ.exe" {
+        return;
+    }
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        let inst = GetModuleHandleW(null());
+        let class = w!("Chrome_WidgetWin_1");
+        let renderer = w!("Chrome_RenderWidgetHostHWND");
+        for name in [class, renderer] {
+            assert_ne!(
+                RegisterClassW(&WNDCLASSW {
+                    lpfnWndProc: Some(if name == class { mock_proc } else { DefWindowProcW }),
+                    hInstance: inst,
+                    lpszClassName: name,
+                    ..Default::default()
+                }),
+                0
+            );
+        }
+        let dpi = GetDpiForSystem() as i32;
+        let style = (WS_OVERLAPPEDWINDOW & !WS_SYSMENU) | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+        let w = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            class,
+            w!("QQ"),
+            style,
+            45,
+            66,
+            860 * dpi / 96,
+            620 * dpi / 96,
+            null_mut(),
+            null_mut(),
+            inst,
+            null(),
+        );
+        assert!(!w.is_null());
+        assert!(!CreateWindowExW(0, renderer, null(), WS_CHILD | WS_VISIBLE, 0, 0, 1, 1, w, null_mut(), inst, null()).is_null());
+        SendMessageW(w, MOCK_SUB_RENDER, 4, 0);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+
+#[test]
+fn qq_reattach_with_retained_config_triggers_post_attach_repaint() {
+    test_desktop("qq-reattach", |exe, mock, label| unsafe {
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let config = exe.with_file_name("FocusWindow.json");
+        // 模拟用户自定义窗口位置/尺寸被保存在 FocusWindow.json 中（而非默认居中 1160x770）。
+        fs::write(
+            &config,
+            r#"{"theme":205,"window":[120,140,1120,790],"auto_attach_authorized":false}"#,
+        )
+        .unwrap();
+
+        // 首次接入：QQ 被缩放到嵌入区并记录嵌入后的窗口几何。
+        let qq1 = spawn(&qq, "--exact mock_qq_single", label);
+        let mut q1 = null_mut();
+        wait_for("qq #1 ready", || {
+            q1 = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ"));
+            !q1.is_null()
+        });
+        let app1 = spawn(exe, "", label);
+        let host1 = find(&app1, w!("FocusWindow.Host"));
+        wait_for("qq #1 discovered", || IsWindowVisible(host1) != 0 && list_count(host1) == 1);
+        let host1_rect = rect(host1);
+        send(host1, WM_COMMAND, 109, 0);
+        wait_for("qq #1 embedded", || in_host(host1, q1) && qq_fills_pane(q1));
+        let embedded_outer = rect(q1);
+        let embedded_pane = rect(GetParent(q1));
+        let dpi = GetDpiForWindow(q1).max(96) as i32;
+        let pad = (4 * dpi + 48) / 96;
+        assert_eq!(embedded_outer.left, embedded_pane.left - pad);
+        assert_eq!(embedded_outer.top, embedded_pane.top);
+        assert_eq!(embedded_outer.right, embedded_pane.right + pad);
+        assert_eq!(embedded_outer.bottom, embedded_pane.bottom + pad);
+        send(host1, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app1.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(qq1);
+        let saved = fs::read_to_string(&config).unwrap();
+        assert!(saved.contains("\"window\""), "config must persist window rect: {saved}");
+
+        // QQ 切换模式后重新启动，按上次嵌入时的位置/尺寸恢复窗口；宿主仍从保留配置恢复相同位置/尺寸。
+        let qq2 = spawn(&qq, "--exact mock_qq_single", label);
+        let mut q2 = null_mut();
+        wait_for("qq #2 ready", || {
+            q2 = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ"));
+            !q2.is_null()
+        });
+        SetWindowPos(
+            q2,
+            null_mut(),
+            embedded_outer.left,
+            embedded_outer.top,
+            embedded_outer.right - embedded_outer.left,
+            embedded_outer.bottom - embedded_outer.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        let app2 = spawn(exe, "", label);
+        let host2 = find(&app2, w!("FocusWindow.Host"));
+        wait_for("qq #2 discovered", || IsWindowVisible(host2) != 0 && list_count(host2) == 1);
+        let hr = rect(host2);
+        assert_eq!(
+            (hr.left, hr.top, hr.right, hr.bottom),
+            (host1_rect.left, host1_rect.top, host1_rect.right, host1_rect.bottom),
+            "second launch must restore the saved host window rect"
+        );
+        send(q2, MOCK_SIZE_INFO, 3, 0);
+        send(q2, MOCK_PAINT_INFO, 1, 0);
+        send(host2, WM_COMMAND, 109, 0);
+        wait_for("qq #2 re-embedded with same geometry", || {
+            in_host(host2, q2) && qq_fills_pane(q2) && send(q2, MOCK_SIZE_INFO, 1, 0) >= 2
+        });
+        let target_w = (embedded_pane.right - embedded_pane.left) + 2 * pad;
+        let target_h = (embedded_pane.bottom - embedded_pane.top) + pad;
+        let lp = send(q2, MOCK_SIZE_INFO, 0, 0) as usize;
+        assert_eq!(
+            ((lp >> 16) & 0xffff, lp & 0xffff),
+            (target_h as usize, target_w as usize),
+            "post-attach WM_SIZE must carry the fitted QQ client size"
+        );
+        wait_for("qq #2 repaint after same-size reattach", || {
+            send(q2, MOCK_PAINT_INFO, 0, 0) > 0
+        });
+        let r2 = rect(q2);
+        assert_eq!((r2.left, r2.top, r2.right, r2.bottom), (embedded_outer.left, embedded_outer.top, embedded_outer.right, embedded_outer.bottom));
+        assert_eq!(GetParent(GetParent(q2)), host2);
+        assert_ne!(IsWindowVisible(q2), 0);
+        assert_ne!(IsWindowVisible(GetParent(q2)), 0);
+        let d3d = FindWindowExW(q2, null_mut(), w!("Intermediate D3D Window"), null());
+        assert!(!d3d.is_null() && IsWindowVisible(d3d) != 0, "D3D child must stay visible");
+        assert_eq!(send(host2, QUERY_STATE, 9, 0), 0);
+
+        send(host2, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app2.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(qq2);
+        let _ = fs::remove_file(&config);
+        let _ = fs::remove_file(&qq);
+        println!("PASS: retained-config same-geometry QQ reattach gets post-attach WM_SIZE and repaint");
+    });
+}
+
+#[test]
+fn qq_switch_to_classic_while_embedded_detaches_then_reattaches() {
+    test_desktop("qq-mode-switch", |exe, mock, label| unsafe {
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let config = exe.with_file_name("FocusWindow.json");
+        fs::write(&config, r#"{"theme":205,"auto_attach_authorized":false}"#).unwrap();
+        let qq_proc = spawn(&qq, "--exact mock_qq_single", label);
+        let mut q = null_mut();
+        wait_for("qq ready", || {
+            q = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ"));
+            !q.is_null()
+        });
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("qq discovered", || IsWindowVisible(host) != 0 && list_count(host) == 1);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("qq embedded", || in_host(host, q) && qq_fills_pane(q));
+        let embedded_outer = rect(q);
+        let pane = GetParent(q);
+
+        // 1) 已嵌入 QQ 原地切到经典模式：必须脱离容器、按经典模式提示，且不卡死不误拉回。
+        send(q, MOCK_QQ_MODE, 0, 0);
+        wait_for("classic QQ detached and counted", || {
+            IsWindow(q) != 0
+                && GetParent(q).is_null()
+                && list_count(host) == 0
+                && send(host, QUERY_STATE, 9, 0) == 1
+        });
+        let st = GetWindowLongW(q, GWL_STYLE) as u32;
+        assert_ne!(st & WS_THICKFRAME, 0, "detached classic QQ must keep WS_THICKFRAME");
+        assert_eq!(st & WS_MAXIMIZEBOX, 0, "detached classic QQ must not be efficiency mode");
+        assert_eq!(st & WS_CHILD, 0);
+        assert_ne!(IsWindowVisible(q), 0);
+        assert_eq!(IsWindow(pane), 0, "embedded pane must be destroyed after detach");
+        let mut toast = null_mut();
+        wait_for("classic detach toast", || {
+            toast = FindWindowW(w!("FocusWindow.Toast"), w!("提示"));
+            !toast.is_null() && IsWindowVisible(toast) != 0
+        });
+        let _ = send(q, MOCK_SIZE_INFO, 1, 0);
+
+        // 2) QQ 切回效率模式，并恢复到之前嵌入区位置/尺寸；再次接入必须触发重排/重绘且不白屏。
+        send(q, MOCK_QQ_MODE, 1, 0);
+        SetWindowPos(
+            q,
+            null_mut(),
+            embedded_outer.left,
+            embedded_outer.top,
+            embedded_outer.right - embedded_outer.left,
+            embedded_outer.bottom - embedded_outer.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        wait_for("efficiency QQ rediscovered", || {
+            IsWindow(q) != 0 && list_count(host) == 1 && send(host, QUERY_STATE, 9, 0) == 0
+        });
+        send(q, MOCK_SIZE_INFO, 3, 0);
+        send(q, MOCK_PAINT_INFO, 1, 0);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("same-geometry reattach laid out and resized", || {
+            in_host(host, q) && qq_fills_pane(q) && send(q, MOCK_SIZE_INFO, 1, 0) >= 2
+        });
+        wait_for("reattached QQ repainted", || send(q, MOCK_PAINT_INFO, 0, 0) > 0);
+        let dpi = GetDpiForWindow(q).max(96) as i32;
+        let pad = (4 * dpi + 48) / 96;
+        let pane2 = rect(GetParent(q));
+        let target_w = (pane2.right - pane2.left) + 2 * pad;
+        let target_h = (pane2.bottom - pane2.top) + pad;
+        let lp = send(q, MOCK_SIZE_INFO, 0, 0) as usize;
+        assert_eq!(
+            ((lp >> 16) & 0xffff, lp & 0xffff),
+            (target_h as usize, target_w as usize)
+        );
+        assert_ne!(IsWindowVisible(q), 0);
+        assert_ne!(IsWindowVisible(GetParent(q)), 0);
+        let d3d = FindWindowExW(q, null_mut(), w!("Intermediate D3D Window"), null());
+        assert!(!d3d.is_null() && IsWindowVisible(d3d) != 0);
+        assert_eq!(list_count(host), 1);
+        assert_eq!(send(host, QUERY_STATE, 9, 0), 0);
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(qq_proc);
+        let _ = fs::remove_file(&config);
+        let _ = fs::remove_file(&qq);
+        println!("PASS: embedded QQ switching to classic detaches with guidance, then same-geometry efficiency reattach repaints");
     });
 }
