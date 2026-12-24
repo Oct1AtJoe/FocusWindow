@@ -8061,3 +8061,167 @@ fn dcomp_disable_env_keeps_dcrendertarget_and_printclient_consistent() {
         println!("PASS: MOW_DISABLE_DCOMP=1 falls back to DCRenderTarget with matching WM_PRINTCLIENT");
     });
 }
+
+// 含 MMUIRenderSubWindowHW 的双微信来回切换期间：宿主右侧客户区须始终有可见子窗覆盖，
+// 且宿主 update rect 不越过侧栏（保证 WM_PAINT 的 side_only 不退化为 false），
+// 切换完成后新窗获焦置顶且 overlay 层级正确，旧窗正常停靠离屏并失活。
+#[test]
+fn dual_wechat_switch_has_no_empty_gap_or_dirty_right() {
+    test_desktop("wx-switch-gap", |exe, mock, label| unsafe {
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+        assert_eq!(send(wx1, MOCK_SUB_RENDER, 3, 0), 0);
+        assert_eq!(send(wx2, MOCK_SUB_RENDER, 3, 0), 0);
+        assert!(
+            !FindWindowExW(wx1, null_mut(), w!("MMUIRenderSubWindowHW"), null()).is_null()
+                && !FindWindowExW(wx2, null_mut(), w!("MMUIRenderSubWindowHW"), null()).is_null()
+        );
+        write_auto_attach_disabled(exe);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("switch gap test discovered both wx", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("switch gap test attached both wx", || {
+            GetAncestor(wx1, GA_ROOT) == host || GetAncestor(wx2, GA_ROOT) == host
+        });
+        let find_idx = |target: HWND| -> usize {
+            for i in 0..2 {
+                send(host, WM_APP + 4, i, 0);
+                if in_host(host, target) {
+                    return i;
+                }
+            }
+            panic!("target wechat index not found");
+        };
+        let wx1_idx = find_idx(wx1);
+        let wx2_idx = find_idx(wx2);
+        let pair = [(wx1_idx, wx1, wx2), (wx2_idx, wx2, wx1)];
+        let pane1 = GetParent(wx1);
+        let pane2 = GetParent(wx2);
+        let side = send(host, QUERY_STATE, 5, 0) as i32;
+        assert!(side > 0);
+        send(host, WM_APP + 4, wx1_idx, 0);
+        wait_for("switch gap initial wx1 ready", || {
+            GetParent(pane1) == host
+                && IsWindowVisible(pane1) != 0
+                && GetAncestor(wx2, GA_ROOT) != host
+                && pane_fills_host(host, pane1, side)
+        });
+        thread::sleep(Duration::from_millis(200));
+
+        let check_overlay_order = |pane: HWND, wx: HWND, step_label: &str| {
+            let close_ov = find_overlay(pane);
+            let edge_ov = edge_overlay_of(pane);
+            assert!(!close_ov.is_null() && IsWindowVisible(close_ov) != 0, "{step_label}: close overlay hidden");
+            assert!(!edge_ov.is_null() && IsWindowVisible(edge_ov) != 0, "{step_label}: edge overlay hidden");
+            let mut order = Vec::new();
+            let mut cur = GetWindow(pane, GW_CHILD);
+            while !cur.is_null() {
+                if cur == close_ov || cur == edge_ov || cur == wx {
+                    order.push(cur);
+                }
+                cur = GetWindow(cur, GW_HWNDNEXT);
+            }
+            assert_eq!(order, vec![close_ov, edge_ov, wx], "{step_label}: overlay z-order mismatch");
+        };
+
+        let mut total_samples = 0usize;
+        let mut total_gaps = 0usize;
+        let mut total_dirty_right = 0usize;
+        let mut max_ur_r = 0i32;
+
+        for step in 0..20usize {
+            let (new_idx, new_wx, old_wx) = pair[step % 2];
+            let new_pane = GetParent(new_wx);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stats = std::sync::Arc::new(std::sync::Mutex::new((0usize, 0usize, 0usize, 0i32)));
+            let stop_c = stop.clone();
+            let stats_c = stats.clone();
+            let desk_u = utf(label);
+            let (h_u, p1_u, p2_u) = (host as usize, pane1 as usize, pane2 as usize);
+            let mon = thread::spawn(move || {
+                let d2 = OpenDesktopW(desk_u.as_ptr(), 0, 0, GENERIC_ALL);
+                if d2.is_null() {
+                    return;
+                }
+                SetThreadDesktop(d2);
+                let (host, p1, p2) = (h_u as HWND, p1_u as HWND, p2_u as HWND);
+                while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                    let v1 = GetParent(p1) == host && IsWindowVisible(p1) != 0;
+                    let v2 = GetParent(p2) == host && IsWindowVisible(p2) != 0;
+                    let mut ur = RECT::default();
+                    let has_ur = GetUpdateRect(host, &mut ur, 0) != 0;
+                    let mut st = stats_c.lock().unwrap();
+                    st.0 += 1;
+                    if !v1 && !v2 {
+                        let v1_b = GetParent(p1) == host && IsWindowVisible(p1) != 0;
+                        let v2_b = GetParent(p2) == host && IsWindowVisible(p2) != 0;
+                        if !v1_b && !v2_b {
+                            st.1 += 1;
+                        }
+                    }
+                    if has_ur && ur.right > side {
+                        st.2 += 1;
+                        if ur.right > st.3 {
+                            st.3 = ur.right;
+                        }
+                    }
+                }
+                CloseDesktop(d2);
+            });
+            thread::sleep(Duration::from_millis(3));
+            if step % 2 == 0 {
+                send(host, WM_APP + 4, new_idx, 0);
+            } else {
+                click_account(host, new_idx);
+            }
+            wait_for("switch gap step settled", || {
+                GetParent(new_pane) == host
+                    && IsWindowVisible(new_pane) != 0
+                    && GetAncestor(old_wx, GA_ROOT) != host
+                    && pane_fills_host(host, new_pane, side)
+            });
+            thread::sleep(Duration::from_millis(25));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            mon.join().unwrap();
+            let st = *stats.lock().unwrap();
+            total_samples += st.0;
+            total_gaps += st.1;
+            total_dirty_right += st.2;
+            max_ur_r = max_ur_r.max(st.3);
+
+            check_overlay_order(new_pane, new_wx, &format!("step {step}"));
+            assert_eq!(
+                send(old_wx, MOCK_ACTIVE_STATE, 0, 0),
+                1,
+                "step {step}: old wechat must be deactivated (WA_INACTIVE)"
+            );
+            let f = focus(host);
+            assert!(
+                f == new_wx || IsChild(new_wx, f) != 0,
+                "step {step}: focus must belong to new wechat, got {f:?}"
+            );
+        }
+
+        assert!(total_samples > 0, "monitor thread did not collect any samples");
+        assert_eq!(
+            total_gaps, 0,
+            "dual wechat switch exposed empty gap between park and unpark ({total_gaps}/{total_samples})"
+        );
+        assert_eq!(
+            total_dirty_right, 0,
+            "dual wechat switch invalidated right client area ({total_dirty_right}/{total_samples}, max_ur_r={max_ur_r}, side={side})"
+        );
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(wx1_proc);
+        drop(wx2_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: dual wechat switch keeps right pane covered with zero empty gap or right-area invalidation ({total_samples} samples)");
+    });
+}

@@ -1103,9 +1103,27 @@ impl App {
         });
     }
 
+    unsafe fn invalidate_host(&self) {
+        if self.current().is_some_and(|c| c.embedded.is_some()) {
+            let area = ui::embed_area(self.host, self.settings.collapsed);
+            InvalidateRect(
+                self.host,
+                &RECT {
+                    left: 0,
+                    top: 0,
+                    right: area.left,
+                    bottom: area.bottom,
+                },
+                0,
+            );
+        } else {
+            InvalidateRect(self.host, null(), 0);
+        }
+    }
+
     unsafe fn redraw_host(&mut self) {
         self.sync_render();
-        InvalidateRect(self.host, null(), 0);
+        self.invalidate_host();
     }
 
     unsafe fn save_window_rect(&mut self) {
@@ -1241,10 +1259,15 @@ impl App {
         } else {
             "Focus Window".into()
         };
-        SetWindowTextW(self.host, wide(&title).as_ptr());
+        let wanted = wide(&title);
+        let mut cur = [0u16; 128];
+        let len = GetWindowTextW(self.host, cur.as_mut_ptr(), cur.len() as i32) as usize;
+        if cur[..len] != wanted[..wanted.len().saturating_sub(1)] {
+            SetWindowTextW(self.host, wanted.as_ptr());
+        }
         self.taskbar_badge.sync(self.host, self.total_unread());
         self.update_tray();
-        InvalidateRect(self.host, null(), 0);
+        self.invalidate_host();
     }
 
     unsafe fn refresh_list(&mut self) {
@@ -1282,7 +1305,28 @@ impl App {
         let mut probe_parked = false;
         let area = ui::embed_area(self.host, self.settings.collapsed);
         let active_idx = self.active_index();
+        // 先迁回并贴合显示活动窗，再停靠其余窗口，避免短暂暴露主窗 DComp 底色或标脏右侧客户区。
+        if live {
+            if let Some(a) = active_idx {
+                let c = &mut self.clients[a];
+                if c.embedded.is_some() && c.valid() && !c.hidden_by_close() {
+                    match c.sync_surface(self.host, true, true, area) {
+                        client::SurfaceSync::Restored => {
+                            outcome.restored = true;
+                            if !self.resizing {
+                                c.place(area, true, true, false, true);
+                            }
+                        }
+                        client::SurfaceSync::Deferred => outcome.deferred = true,
+                        client::SurfaceSync::Unchanged => {}
+                    }
+                }
+            }
+        }
         for (i, c) in self.clients.iter_mut().enumerate() {
+            if live && active_idx == Some(i) {
+                continue;
+            }
             if c.embedded.is_some() && c.valid() && !c.hidden_by_close() {
                 let was_parked = c.parked();
                 match c.sync_surface(self.host, live, active_idx == Some(i), area) {
@@ -1360,21 +1404,7 @@ impl App {
         }
         let area = ui::embed_area(self.host, self.settings.collapsed);
         self.position_clients(area, reorder);
-        if self.current().is_some_and(|c| c.embedded.is_some()) {
-            // 有已嵌入活动客户端时仅刷新左侧悬浮栏，避免整窗重绘引发客户端闪屏。
-            InvalidateRect(
-                self.host,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: area.left,
-                    bottom: area.bottom,
-                },
-                0,
-            );
-        } else {
-            InvalidateRect(self.host, null(), 0);
-        }
+        self.invalidate_host();
         sync.restored
     }
 
@@ -1684,24 +1714,30 @@ impl App {
             if !pair_drained {
                 self.deferred_work = Some(DeferredWork::Switch { activate });
                 self.sync_render();
-                let area = ui::embed_area(self.host, self.settings.collapsed);
-                InvalidateRect(
-                    self.host,
-                    &RECT {
-                        left: 0,
-                        top: 0,
-                        right: area.left,
-                        bottom: area.bottom,
-                    },
-                    0,
-                );
+                self.invalidate_host();
                 self.schedule_fit_retry(true);
                 return;
             }
             self.deferred_work = None;
             let live = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
             let area = ui::embed_area(self.host, self.settings.collapsed);
-            let mut pair_deferred = false;
+            // 先迁回并贴合显示新窗盖住旧窗，再移走旧窗离屏，避免露出 DComp 主窗底色或触发右侧标脏。
+            if self.clients[i].embedded.is_some()
+                && self.clients[i].valid()
+                && !self.clients[i].hidden_by_close()
+                && matches!(
+                    self.clients[i].sync_surface(self.host, live, true, area),
+                    client::SurfaceSync::Deferred
+                )
+            {
+                self.deferred_work = Some(DeferredWork::Switch { activate });
+                self.sync_render();
+                self.invalidate_host();
+                self.schedule_fit_retry(true);
+                return;
+            }
+            self.clients[i].place(area, true, true, false, true);
+            let mut old_deferred = false;
             if let Some(p) = prev_idx {
                 if p != i
                     && self.clients[p].embedded.is_some()
@@ -1712,47 +1748,20 @@ impl App {
                         client::SurfaceSync::Deferred
                     )
                 {
-                    pair_deferred = true;
+                    old_deferred = true;
                 }
             }
-            if self.clients[i].embedded.is_some()
-                && self.clients[i].valid()
-                && !self.clients[i].hidden_by_close()
-                && matches!(
-                    self.clients[i].sync_surface(self.host, live, true, area),
-                    client::SurfaceSync::Deferred
-                )
-            {
-                pair_deferred = true;
+            for (idx, c) in self.clients.iter().enumerate() {
+                if idx != i {
+                    c.place(area, false, true, false, true);
+                }
             }
-            if pair_deferred {
-                self.deferred_work = Some(DeferredWork::Switch { activate });
-                self.sync_render();
-                InvalidateRect(
-                    self.host,
-                    &RECT {
-                        left: 0,
-                        top: 0,
-                        right: area.left,
-                        bottom: area.bottom,
-                    },
-                    0,
-                );
-                self.schedule_fit_retry(true);
-                return;
+            if old_deferred {
+                self.deferred_work = Some(DeferredWork::SyncOnly);
             }
-            self.position_clients(area, true);
+            self.schedule_fit_retry(true);
             // 只重绘左侧悬浮栏区域，绝不闪右侧已嵌入客户端。
-            InvalidateRect(
-                self.host,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: area.left,
-                    bottom: area.bottom,
-                },
-                0,
-            );
+            self.invalidate_host();
         } else if !already_laid_out {
             let pause = badge::pause_guard_for(
                 self.clients[i].hwnd as usize,
