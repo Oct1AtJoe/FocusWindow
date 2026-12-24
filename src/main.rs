@@ -4703,7 +4703,12 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
             }
             return 0;
         }
-        WM_NCPAINT => return 0,
+        WM_NCPAINT => {
+            // 系统在窗口区域更新后才发 WM_NCPAINT；此时同步补画，避免缩放新暴露的侧栏
+            // 在异步 WM_PAINT 排队期间显示纯黑空帧。
+            UpdateWindow(w);
+            return 0;
+        }
         WM_NCACTIVATE if IsIconic(w) == 0 => return 1,
         WM_SETTEXT => {
             let style = GetWindowLongW(w, GWL_STYLE) as u32;
@@ -4760,7 +4765,9 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                     if let Some(r) = state.as_mut() {
                         let view = r.view.clone();
                         let layout = r.layout.clone();
-                        r.canvas.paint_host(w, dc, &view, &layout);
+                        // 仅左侧栏被无效化时把 D2D 绑定限制在侧栏宽度内，避免整窗离屏缓冲拖慢拖拽帧。
+                        let side_only = ps.rcPaint.right <= layout.side_px;
+                        r.canvas.paint_host(w, dc, &view, &layout, side_only);
                     }
                 }
             });
@@ -4773,7 +4780,7 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                     if let Some(r) = state.as_mut() {
                         let view = r.view.clone();
                         let layout = r.layout.clone();
-                        r.canvas.paint_host(w, wp as _, &view, &layout);
+                        r.canvas.paint_host(w, wp as _, &view, &layout, false);
                     }
                 }
             });
