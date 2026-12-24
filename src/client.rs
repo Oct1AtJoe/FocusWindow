@@ -13,6 +13,7 @@ static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static FOCUS_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
 static PANE_DARK: AtomicBool = AtomicBool::new(false);
+static PANE_GLASS: AtomicBool = AtomicBool::new(false);
 static PANE_MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static PANE_CLIENT_DRAG: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy)]
@@ -127,8 +128,33 @@ pub fn set_pane_theme(dark: bool) {
     PANE_DARK.store(dark, Ordering::Relaxed);
 }
 
+pub fn set_pane_glass(enabled: bool) {
+    PANE_GLASS.store(enabled, Ordering::Relaxed);
+}
+
 const PANE_KIND_WECHAT: isize = 1;
 const PANE_KIND_QQ: isize = 2;
+
+fn pane_uses_glass_brush(pane_kind: isize, glass_host: bool) -> bool {
+    glass_host && pane_kind == PANE_KIND_WECHAT
+}
+
+unsafe fn fill_pane_bg(w: HWND, dc: HDC, r: &RECT) {
+    let kind = GetWindowLongPtrW(w, GWLP_USERDATA);
+    if pane_uses_glass_brush(kind, PANE_GLASS.load(Ordering::Relaxed)) {
+        // DWM 玻璃宿主上纯黑刷 = alpha 0 透明，让宿主 Mica 透给微信半透明边框/导航栏。
+        FillRect(dc, r, GetStockObject(BLACK_BRUSH) as HBRUSH);
+        return;
+    }
+    let rgb = if PANE_DARK.load(Ordering::Relaxed) {
+        0x141414
+    } else {
+        0xF0F4FB
+    };
+    let brush = CreateSolidBrush(ui::colorref(rgb));
+    FillRect(dc, r, brush);
+    DeleteObject(brush as _);
+}
 
 // 微信 4.2.x 客户区右上角关闭按钮实测几何（96 DPI 下 44×40 DIP，贴客户区右边界与顶边）。
 const WECHAT_CLOSE_BTN_W_DIP: i32 = 44;
@@ -506,28 +532,14 @@ unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             let dc = wp as HDC;
             let mut r = RECT::default();
             if !dc.is_null() && GetClientRect(w, &mut r) != 0 {
-                let rgb = if PANE_DARK.load(Ordering::Relaxed) {
-                    0x141414
-                } else {
-                    0xF0F4FB
-                };
-                let brush = CreateSolidBrush(ui::colorref(rgb));
-                FillRect(dc, &r, brush);
-                DeleteObject(brush as _);
+                fill_pane_bg(w, dc, &r);
             }
             return 1;
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
-            let rgb = if PANE_DARK.load(Ordering::Relaxed) {
-                0x141414
-            } else {
-                0xF0F4FB
-            };
-            let brush = CreateSolidBrush(ui::colorref(rgb));
-            FillRect(dc, &ps.rcPaint, brush);
-            DeleteObject(brush as _);
+            fill_pane_bg(w, dc, &ps.rcPaint);
             EndPaint(w, &ps);
             return 0;
         }
@@ -4536,6 +4548,115 @@ mod edge_tests {
             );
             assert_eq!(edge_resize_code(-1, 0, w, h, dpi), None);
             assert_eq!(edge_resize_code(w, 0, w, h, dpi), None);
+        }
+    }
+
+    #[test]
+    fn pane_glass_brush_routing_and_render() {
+        assert!(pane_uses_glass_brush(PANE_KIND_WECHAT, true));
+        assert!(!pane_uses_glass_brush(PANE_KIND_WECHAT, false));
+        assert!(!pane_uses_glass_brush(PANE_KIND_QQ, true));
+        assert!(!pane_uses_glass_brush(PANE_KIND_QQ, false));
+        assert!(!pane_uses_glass_brush(0, true));
+
+        unsafe {
+            let host = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("PaneGlassHost"),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!host.is_null());
+            let cls = ensure_pane_class();
+            let mk_pane = |kind: isize| {
+                let p = CreateWindowExW(
+                    0,
+                    cls,
+                    null(),
+                    WS_CHILD,
+                    0,
+                    0,
+                    16,
+                    16,
+                    host,
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                assert!(!p.is_null());
+                SetWindowLongPtrW(p, GWLP_USERDATA, kind);
+                p
+            };
+            let wx_pane = mk_pane(PANE_KIND_WECHAT);
+            let qq_pane = mk_pane(PANE_KIND_QQ);
+
+            let dc = CreateCompatibleDC(null_mut());
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 16,
+                    biHeight: -16,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = null_mut();
+            let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!dib.is_null() && !bits.is_null());
+            let old = SelectObject(dc, dib as _);
+            let rc = RECT {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 16,
+            };
+            let sample_rgb = || -> u32 {
+                GdiFlush();
+                *(bits.cast::<u32>().add(8 * 16 + 8)) & 0x00ff_ffff
+            };
+
+            let prev_glass = PANE_GLASS.load(Ordering::Relaxed);
+            let prev_dark = PANE_DARK.load(Ordering::Relaxed);
+
+            // 1) 玻璃宿主开启 + 浅色：微信 pane 刷纯黑(玻璃透明)，QQ pane 保持浅色实体刷
+            set_pane_glass(true);
+            set_pane_theme(false);
+            fill_pane_bg(wx_pane, dc, &rc);
+            assert_eq!(sample_rgb(), 0x000000);
+            fill_pane_bg(qq_pane, dc, &rc);
+            assert_eq!(sample_rgb(), 0xF0F4FB);
+
+            // 2) 玻璃宿主开启 + 深色：微信仍刷纯黑，QQ 保持深色实体刷
+            set_pane_theme(true);
+            fill_pane_bg(wx_pane, dc, &rc);
+            assert_eq!(sample_rgb(), 0x000000);
+            fill_pane_bg(qq_pane, dc, &rc);
+            assert_eq!(sample_rgb(), 0x141414);
+
+            // 3) 玻璃宿主关闭（无 DWM / 隔离桌面 / Win10 降级）：微信恢复实体刷
+            set_pane_glass(false);
+            set_pane_theme(false);
+            fill_pane_bg(wx_pane, dc, &rc);
+            assert_eq!(sample_rgb(), 0xF0F4FB);
+
+            set_pane_glass(prev_glass);
+            set_pane_theme(prev_dark);
+            SelectObject(dc, old);
+            DeleteObject(dib as _);
+            DeleteDC(dc);
+            DestroyWindow(wx_pane);
+            DestroyWindow(qq_pane);
+            DestroyWindow(host);
         }
     }
 }
