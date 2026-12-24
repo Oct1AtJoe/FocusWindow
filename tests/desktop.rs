@@ -7880,6 +7880,11 @@ fn embedded_resize_sidebar_has_no_black_flash() {
         wait_for("flash test discovered wx", || {
             IsWindowVisible(host) != 0 && list_count(host) == 1
         });
+        assert_eq!(
+            send(host, QUERY_STATE, 8, 0),
+            0,
+            "isolated desktop must automatically fall back to DCRenderTarget"
+        );
         send(host, WM_COMMAND, 107, 0);
         wait_for("flash test attached wx", || {
             GetAncestor(wx, GA_ROOT) == host && in_host(host, wx)
@@ -7995,5 +8000,64 @@ fn embedded_resize_sidebar_has_no_black_flash() {
         drop(wx_proc);
         let _ = fs::remove_file(exe.with_extension("json"));
         println!("PASS: sidebar repaints synchronously during resize with no black/unpainted frame");
+    });
+}
+
+#[test]
+fn dcomp_disable_env_keeps_dcrendertarget_and_printclient_consistent() {
+    test_desktop("dcomp-disable", |exe, _mock, label| unsafe {
+        write_auto_attach_disabled(exe);
+        let mut desktop_u = utf(label);
+        let si = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: desktop_u.as_mut_ptr(),
+            ..Default::default()
+        };
+        let mut env_block: Vec<u16> = Vec::new();
+        for (k, v) in std::env::vars_os() {
+            if k.eq_ignore_ascii_case("MOW_DISABLE_DCOMP") {
+                continue;
+            }
+            env_block.extend(utf(&format!(
+                "{}={}",
+                k.to_string_lossy(),
+                v.to_string_lossy()
+            )));
+        }
+        env_block.extend(utf("MOW_DISABLE_DCOMP=1"));
+        env_block.push(0);
+        let mut pi = PROCESS_INFORMATION::default();
+        let mut cmd = utf(&format!("\"{}\"", exe.display()));
+        assert_ne!(
+            CreateProcessW(
+                null(),
+                cmd.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                CREATE_NO_WINDOW | 0x0000_0400, // CREATE_UNICODE_ENVIRONMENT
+                env_block.as_mut_ptr().cast(),
+                null(),
+                &si,
+                &mut pi,
+            ),
+            0
+        );
+        let app = Process(pi);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("dcomp-disable host visible", || IsWindowVisible(host) != 0);
+        assert_eq!(send(host, QUERY_STATE, 8, 0), 0);
+        let (cw, ch, full) = capture_client(host);
+        let px_at = |x: i32, y: i32| full[(y * cw + x) as usize];
+        let surf_mid = client_surface_px(host, cw / 2, ch / 2).expect("surface sample");
+        assert!(
+            px_close(surf_mid, px_at(cw / 2, ch / 2), 6),
+            "WM_PRINTCLIENT mismatch: surface #{surf_mid:08x} vs print #{:08x}",
+            px_at(cw / 2, ch / 2)
+        );
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: MOW_DISABLE_DCOMP=1 falls back to DCRenderTarget with matching WM_PRINTCLIENT");
     });
 }
