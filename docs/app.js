@@ -271,40 +271,129 @@
   }
   loadReleases();
 
-  // 左侧 Orbit 轨标随滚动同步当前区域
+  // 左侧 Orbit 轨标随点击与滚动确定性同步当前区域（以 .hero 替代整页 body 作为顶部测算目标）
   const navLinks = Array.from(document.querySelectorAll('.orbit-nav a[data-nav]'));
-  const observed = navLinks
-    .map((a) => ({ link: a, el: document.getElementById(a.dataset.nav) }))
-    .filter((entry) => entry.el);
+  const sections = navLinks
+    .map((link) => {
+      const id = link.dataset.nav;
+      const el = id === 'top' ? (document.querySelector('.hero') || document.body) : document.getElementById(id);
+      return el ? { id, link, el } : null;
+    })
+    .filter(Boolean);
 
-  if ('IntersectionObserver' in window && observed.length) {
-    const visibleMap = new Map();
-    const observer = new IntersectionObserver((entries) => {
-      for (const entry of entries) {
-        visibleMap.set(entry.target.id, entry.isIntersecting ? entry.intersectionRatio : 0);
-      }
-      let currentId = 'top';
-      if (window.scrollY > 180) {
-        let bestRatio = 0;
-        for (const item of observed) {
-          if (item.el.id === 'top') continue;
-          const ratio = visibleMap.get(item.el.id) || 0;
-          if (ratio > bestRatio) {
-            bestRatio = ratio;
-            currentId = item.el.id;
-          }
-        }
-        if (bestRatio === 0) return;
-      }
-      for (const item of observed) {
-        if (item.el.id === currentId) {
+  if (sections.length) {
+    const validIds = new Set(sections.map((item) => item.id));
+    let currentId = '';
+    let lockedId = null;
+    let lockTimer = 0;
+    let rafId = 0;
+
+    const setCurrent = (id) => {
+      if (id === currentId) return;
+      currentId = id;
+      for (const item of sections) {
+        if (item.id === id) {
           item.link.setAttribute('aria-current', 'location');
         } else {
           item.link.removeAttribute('aria-current');
         }
       }
-    }, { rootMargin: '-18% 0px -60% 0px', threshold: [0, 0.15, 0.4] });
+    };
 
-    for (const item of observed) observer.observe(item.el);
+    const getActiveId = () => {
+      const scrollY = window.scrollY;
+      if (scrollY <= 4) return 'top';
+      const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
+      if (maxScroll > 0 && scrollY >= maxScroll - 2) {
+        return sections[sections.length - 1].id;
+      }
+      const padTop = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
+      const probeY = padTop + Math.min(96, Math.round(window.innerHeight * 0.12));
+      let active = 'top';
+      for (const item of sections) {
+        if (item.id === 'top') continue;
+        if (item.el.getBoundingClientRect().top <= probeY) {
+          active = item.id;
+        } else {
+          break;
+        }
+      }
+      return active;
+    };
+
+    const clearLock = () => {
+      if (!lockedId) return;
+      clearTimeout(lockTimer);
+      lockedId = null;
+    };
+
+    const updateCurrent = () => {
+      rafId = 0;
+      if (lockedId) {
+        setCurrent(lockedId);
+        return;
+      }
+      setCurrent(getActiveId());
+    };
+
+    const scheduleUpdate = () => {
+      if (lockedId) {
+        clearTimeout(lockTimer);
+        lockTimer = setTimeout(() => {
+          lockedId = null;
+          setCurrent(getActiveId());
+        }, 160);
+        return;
+      }
+      if (!rafId) rafId = requestAnimationFrame(updateCurrent);
+    };
+
+    document.addEventListener('click', (event) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      const anchor = event.target.closest('a[href^="#"]');
+      if (!anchor) return;
+      const targetId = anchor.getAttribute('href').slice(1);
+      if (!validIds.has(targetId)) return;
+      clearTimeout(lockTimer);
+      lockedId = targetId;
+      setCurrent(targetId);
+      // ponytail: 无 scrollend 或已在目标位置不触发滚动时用 180ms 兜底解锁，滚动中由 scroll/scrollend 持续顺延或收尾
+      lockTimer = setTimeout(() => {
+        lockedId = null;
+        setCurrent(getActiveId());
+      }, 180);
+    });
+
+    window.addEventListener('scroll', scheduleUpdate, { passive: true });
+    window.addEventListener('resize', scheduleUpdate, { passive: true });
+    window.addEventListener('scrollend', () => {
+      if (!lockedId) return;
+      clearLock();
+      setCurrent(getActiveId());
+    }, { passive: true });
+    // 用户主动滚轮/触摸/翻页键时立刻解除点击锁，恢复实时跟随滚动
+    for (const evt of ['wheel', 'touchstart']) {
+      window.addEventListener(evt, clearLock, { passive: true });
+    }
+    window.addEventListener('keydown', (event) => {
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
+        clearLock();
+      }
+    });
+    window.addEventListener('hashchange', () => {
+      const id = location.hash.slice(1);
+      if (validIds.has(id)) setCurrent(id);
+      else scheduleUpdate();
+    });
+
+    if ('ResizeObserver' in window) {
+      const mainEl = document.querySelector('main');
+      if (mainEl) new ResizeObserver(scheduleUpdate).observe(mainEl);
+    }
+
+    const initialHash = location.hash.slice(1);
+    setCurrent(validIds.has(initialHash) && window.scrollY > 4 ? initialHash : getActiveId());
   }
 })();
