@@ -703,6 +703,9 @@ pub struct Embedded {
     style: u32,
     exstyle: u32,
     last_screen_pos: Cell<Option<(i32, i32)>>,
+    // 首次接入后尚未在 SetParent 之后收到一次尺寸/重绘同步；同尺寸再接入时 pane 已与子窗对齐，
+    // fit_child 会提前返回，必须补发一次 WM_SIZE/重绘触发 Chromium(D3D) 重排，否则可能白屏。
+    post_attach_sync: Cell<bool>,
 }
 
 const GPU_MISSING_DEBOUNCE_COUNT: u8 = 3;
@@ -869,7 +872,33 @@ unsafe fn identity(kind: Kind, w: HWND, pid: u32) -> Option<(String, u64)> {
     Some((key, ts))
 }
 
-unsafe fn window_kind(w: HWND) -> Option<Kind> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QqWindowMode {
+    Efficiency,
+    Classic,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowMatch {
+    Client(Kind),
+    QqClassic,
+}
+
+fn classify_qq_window(style: u32, width: i32, height: i32, dpi: i32) -> Option<QqWindowMode> {
+    if style & WS_THICKFRAME == 0 {
+        return None;
+    }
+    let dpi = dpi.max(96);
+    if height < 350 * dpi / 96 {
+        return None;
+    }
+    if style & WS_MAXIMIZEBOX != 0 && width >= 540 * dpi / 96 {
+        return Some(QqWindowMode::Efficiency);
+    }
+    (width >= 260 * dpi / 96).then_some(QqWindowMode::Classic)
+}
+
+unsafe fn classify_window(w: HWND) -> Option<WindowMatch> {
     let style = GetWindowLongW(w, GWL_STYLE) as u32;
     if IsWindowVisible(w) == 0
         || !GetWindow(w, GW_OWNER).is_null()
@@ -881,18 +910,15 @@ unsafe fn window_kind(w: HWND) -> Option<Kind> {
     let mut class = [0; 128];
     let n = GetClassNameW(w, class.as_mut_ptr(), class.len() as i32);
     let class = String::from_utf16_lossy(&class[..n as usize]);
-    let kind = if (class.starts_with("Qt") && class.ends_with("QWindowIcon"))
-        || class == "WeChatMainWndForPC"
-    {
-        Kind::WeChat
-    } else if class == "Chrome_WidgetWin_1"
-        && style & (WS_THICKFRAME | WS_MAXIMIZEBOX) == (WS_THICKFRAME | WS_MAXIMIZEBOX)
-        && !FindWindowExW(w, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null()).is_null()
-    {
-        Kind::Qq
-    } else {
+    let is_wechat = (class.starts_with("Qt") && class.ends_with("QWindowIcon"))
+        || class == "WeChatMainWndForPC";
+    let is_qq = !is_wechat
+        && class == "Chrome_WidgetWin_1"
+        && (style & WS_THICKFRAME != 0)
+        && !FindWindowExW(w, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null()).is_null();
+    if !is_wechat && !is_qq {
         return None;
-    };
+    }
     let mut wp = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as _,
         ..Default::default()
@@ -905,7 +931,39 @@ unsafe fn window_kind(w: HWND) -> Option<Kind> {
         GetWindowRect(w, &mut r);
     }
     let dpi = GetDpiForWindow(w).max(96) as i32;
-    ((r.right - r.left) >= 540 * dpi / 96 && (r.bottom - r.top) >= 350 * dpi / 96).then_some(kind)
+    let (width, height) = (r.right - r.left, r.bottom - r.top);
+    if is_wechat {
+        (width >= 540 * dpi / 96 && height >= 350 * dpi / 96)
+            .then_some(WindowMatch::Client(Kind::WeChat))
+    } else {
+        match classify_qq_window(style, width, height, dpi)? {
+            QqWindowMode::Efficiency => Some(WindowMatch::Client(Kind::Qq)),
+            QqWindowMode::Classic => Some(WindowMatch::QqClassic),
+        }
+    }
+}
+
+unsafe fn window_kind(w: HWND) -> Option<Kind> {
+    match classify_window(w) {
+        Some(WindowMatch::Client(kind)) => Some(kind),
+        _ => None,
+    }
+}
+
+pub unsafe fn discover_qq_classic_count() -> usize {
+    unsafe extern "system" fn visit(w: HWND, data: LPARAM) -> i32 {
+        if classify_window(w) == Some(WindowMatch::QqClassic) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(w, &mut pid);
+            if identity(Kind::Qq, w, pid).is_some() && window_count(Kind::Qq, w).is_some() {
+                *(data as *mut usize) += 1;
+            }
+        }
+        1
+    }
+    let mut count = 0usize;
+    EnumWindows(Some(visit), &mut count as *mut usize as _);
+    count
 }
 
 pub unsafe fn discover() -> Vec<Client> {
@@ -1058,6 +1116,19 @@ pub enum ControlAction {
     Refit,
 }
 
+unsafe fn post_attach_size_sync(w: HWND) {
+    let mut cr = RECT::default();
+    if GetClientRect(w, &mut cr) != 0 && cr.right > 0 && cr.bottom > 0 {
+        PostMessageW(
+            w,
+            WM_SIZE,
+            SIZE_RESTORED as usize,
+            pack_size(cr.right, cr.bottom),
+        );
+    }
+    RedrawWindow(w, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
 impl Client {
     pub fn name(&self) -> String {
         if self.note.is_empty() {
@@ -1155,6 +1226,32 @@ impl Client {
                 None => window_kind(self.hwnd) == Some(self.kind) && self.title_count().is_some(),
             }
     }
+    // 已嵌入的 QQ 主窗若被 QQ 切回经典模式（丢失 attach 强制的 WS_MAXIMIZEBOX，或原地收窄到经典窄面板），
+    // 需脱离嵌入并按经典模式窗口处理，避免被强行拉回嵌入尺寸或白屏。
+    pub unsafe fn classic_mode_while_embedded(&self) -> bool {
+        if self.kind != Kind::Qq {
+            return false;
+        }
+        let Some(e) = &self.embedded else {
+            return false;
+        };
+        if GetParent(self.hwnd) != e.pane {
+            return false;
+        }
+        let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+        if style & WS_MAXIMIZEBOX == 0 {
+            return true;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(self.hwnd, &mut r) == 0 {
+            return false;
+        }
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
+        let pad = self.frame_padding();
+        let width = (r.right - r.left) - 2 * pad;
+        let height = (r.bottom - r.top) - pad;
+        width < 500 * dpi / 96 && height >= 350 * dpi / 96
+    }
     pub unsafe fn attach(&mut self, host: HWND) -> Result<(), &'static str> {
         let w = self.hwnd;
         if self.embedded.is_some() {
@@ -1246,6 +1343,7 @@ impl Client {
             style,
             exstyle,
             last_screen_pos: Cell::new(None),
+            post_attach_sync: Cell::new(self.kind == Kind::Qq),
         };
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as _,
@@ -1495,6 +1593,70 @@ impl Client {
                     }
                 }
             }
+        }
+        DestroyWindow(e.pane);
+        if !e.surface.is_null() && IsWindow(e.surface) != 0 {
+            DestroyWindow(e.surface);
+        }
+        self.generation = next_generation();
+        self.failed = None;
+        self.embedded = None;
+        self.count = 0;
+        self.badge_count = 0;
+        self.badge = false;
+        self.acknowledge();
+        true
+    }
+    // 将已切为经典模式的 QQ 窗口以独立顶层经典窗口形式弹出（不恢复旧的效率模式样式/几何），
+    // 随后由 discover_qq_classic_count 识别并引导切回效率模式。
+    pub unsafe fn detach_classic(&mut self, taskbar: &mut notify::TaskbarBadge) -> bool {
+        let Some(e) = &self.embedded else { return true };
+        let pause = badge::pause_guard_for(self.hwnd as usize, badge::PAUSE_WAIT_TIMEOUT);
+        if !pause.is_drained() {
+            return false;
+        }
+        let mut wr = RECT::default();
+        GetWindowRect(self.hwnd, &mut wr);
+        // 停靠在离屏 surface 时当前屏幕坐标为负，改按接入前的原始顶层位置弹出。
+        let (out_x, out_y) = if e.parked {
+            (e.placement.rcNormalPosition.left, e.placement.rcNormalPosition.top)
+        } else {
+            (wr.left, wr.top)
+        };
+        ShowWindow(e.pane, SW_HIDE);
+        let policy = 0i32; // DWMNCRP_USEWINDOWSTYLE
+        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            self.hwnd,
+            2,
+            (&policy as *const i32).cast(),
+            4,
+        );
+        let classic_style = (e.style & !(WS_MAXIMIZEBOX | WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE))
+            | WS_VISIBLE;
+        // 先恢复顶层经典样式再解绑父容器，避免 WS_CHILD 窗口被 SetParent 到桌面后随容器销毁。
+        set_style(self.hwnd, GWL_EXSTYLE, e.exstyle);
+        set_style(self.hwnd, GWL_STYLE, classic_style);
+        let target_parent = if !e.orig_parent.is_null() && IsWindow(e.orig_parent) != 0 {
+            e.orig_parent
+        } else {
+            null_mut()
+        };
+        SetParent(self.hwnd, target_parent);
+        if IsChild(e.pane, self.hwnd) != 0 || GetParent(self.hwnd) == e.pane {
+            ShowWindow(e.pane, SW_SHOWNA);
+            return false;
+        }
+        SetWindowPos(
+            self.hwnd,
+            null_mut(),
+            out_x,
+            out_y,
+            wr.right - wr.left,
+            wr.bottom - wr.top,
+            SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        if self.kind == Kind::Qq && IsWindowVisible(self.hwnd) != 0 {
+            taskbar.set_tab(self.hwnd, true);
         }
         DestroyWindow(e.pane);
         if !e.surface.is_null() && IsWindow(e.surface) != 0 {
@@ -1786,6 +1948,10 @@ impl Client {
         {
             return true;
         }
+        // 已嵌入 QQ 若已切为经典模式，停止强行拉回嵌入尺寸，交由主循环脱离并引导用户切回效率模式。
+        if self.kind == Kind::Qq && self.classic_mode_while_embedded() {
+            return true;
+        }
         // 兜底：若微信自身清除了 WS_VISIBLE（非覆盖窗路径），宿主可见时异步恢复显示，避免恢复宿主后空白。
         if self.kind == Kind::WeChat
             && GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0
@@ -1795,16 +1961,30 @@ impl Client {
         if IsIconic(self.hwnd) != 0 || IsZoomed(self.hwnd) != 0 {
             ShowWindowAsync(self.hwnd, SW_RESTORE);
         }
+        let post_attach = e.post_attach_sync.replace(false);
         if self
             .content_rect()
             .is_some_and(|cr| EqualRect(&cr, &pane_r) != 0)
         {
+            if post_attach {
+                post_attach_size_sync(self.hwnd);
+            }
             self.sync_screen_pos();
             return true;
         }
         let (width, height) = (pane_r.right - pane_r.left, pane_r.bottom - pane_r.top);
         let ins = nc_insets(self.hwnd);
         let pad = self.frame_padding();
+        let (target_w, target_h) = (
+            width + ins.left + ins.right + 2 * pad,
+            height + ins.top + ins.bottom + pad,
+        );
+        // 跨进程 SetParent 可能把子窗按容器相对坐标重排；若最终尺寸本就等于目标尺寸，异步 SetWindowPos
+        // 只平移不触发 WM_SIZE，仍需补发一次 WM_SIZE/重绘，避免 Chromium(D3D) 停留在旧表面白屏。
+        let mut cur = RECT::default();
+        let size_unchanged = GetWindowRect(self.hwnd, &mut cur) != 0
+            && cur.right - cur.left == target_w
+            && cur.bottom - cur.top == target_h;
         e.last_screen_pos.set(None);
         // 永远使用纯异步 SWP_ASYNCWINDOWPOS 且不传 SWP_FRAMECHANGED，彻底杜绝跨进程 SetParent 缩放死锁。
         // 异步调用后不立即读取过期坐标，交由有限次 FIT_TIMER / sample() 兜底 / EqualRect 成立路径补发真实 WM_MOVE。
@@ -1813,10 +1993,13 @@ impl Client {
             null_mut(),
             -ins.left - pad,
             -ins.top,
-            width + ins.left + ins.right + 2 * pad,
-            height + ins.top + ins.bottom + pad,
+            target_w,
+            target_h,
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
         );
+        if post_attach && size_unchanged {
+            post_attach_size_sync(self.hwnd);
+        }
         false
     }
     // 判断已嵌入子窗口是否相对父容器发生了纯平移（宽高不变），用于识别拖动客户端标题栏。
@@ -4221,6 +4404,68 @@ fn restore_placement_reveals_minimized_only_when_requested() {
         restore_placement(make(SW_SHOWMAXIMIZED, 0), true).showCmd,
         SW_SHOWMAXIMIZED as u32
     );
+}
+
+#[test]
+fn classify_qq_window_distinguishes_efficiency_classic_and_ignored() {
+    // 1) 真机实测经典模式：style=0x14C60000（含 WS_THICKFRAME，无 WS_MAXIMIZEBOX），400×1173 @ 96 DPI
+    let classic_real_style = 0x14C6_0000u32;
+    assert_ne!(classic_real_style & WS_THICKFRAME, 0);
+    assert_eq!(classic_real_style & WS_MAXIMIZEBOX, 0);
+    assert_eq!(
+        classify_qq_window(classic_real_style, 400, 1173, 96),
+        Some(QqWindowMode::Classic)
+    );
+    // 缺 WS_MAXIMIZEBOX 但宽度较宽仍属于非效率模式 -> Classic
+    assert_eq!(
+        classify_qq_window(classic_real_style, 640, 720, 96),
+        Some(QqWindowMode::Classic)
+    );
+    // 2) 有 WS_MAXIMIZEBOX 但正常宽 < 540 DIP（如 400×1173）-> Classic
+    let eff_style = WS_THICKFRAME | WS_MAXIMIZEBOX | WS_VISIBLE;
+    assert_eq!(
+        classify_qq_window(eff_style, 400, 1173, 96),
+        Some(QqWindowMode::Classic)
+    );
+    assert_eq!(
+        classify_qq_window(eff_style, 539, 350, 96),
+        Some(QqWindowMode::Classic)
+    );
+    // 3) 效率模式不误报为经典模式
+    assert_eq!(
+        classify_qq_window(eff_style, 540, 350, 96),
+        Some(QqWindowMode::Efficiency)
+    );
+    assert_eq!(
+        classify_qq_window(eff_style, 860, 620, 96),
+        Some(QqWindowMode::Efficiency)
+    );
+    // 4) 缺少 WS_THICKFRAME 或尺寸过小不误报
+    assert_eq!(classify_qq_window(WS_VISIBLE | WS_MAXIMIZEBOX, 400, 800, 96), None);
+    assert_eq!(classify_qq_window(classic_real_style, 259, 600, 96), None);
+    assert_eq!(classify_qq_window(classic_real_style, 260, 349, 96), None);
+    assert_eq!(classify_qq_window(classic_real_style, 260, 350, 96), Some(QqWindowMode::Classic));
+    // 5) 高 DPI 缩放边界（125%/150%/200%）
+    for dpi in [120, 144, 192] {
+        let min_classic_w = 260 * dpi / 96;
+        let min_eff_w = 540 * dpi / 96;
+        let min_h = 350 * dpi / 96;
+        assert_eq!(classify_qq_window(classic_real_style, min_classic_w - 1, min_h, dpi), None);
+        assert_eq!(
+            classify_qq_window(classic_real_style, min_classic_w, min_h, dpi),
+            Some(QqWindowMode::Classic)
+        );
+        assert_eq!(classify_qq_window(classic_real_style, min_classic_w, min_h - 1, dpi), None);
+        assert_eq!(
+            classify_qq_window(eff_style, min_eff_w - 1, min_h, dpi),
+            Some(QqWindowMode::Classic)
+        );
+        assert_eq!(
+            classify_qq_window(eff_style, min_eff_w, min_h, dpi),
+            Some(QqWindowMode::Efficiency)
+        );
+        assert_eq!(classify_qq_window(eff_style, min_eff_w, min_h - 1, dpi), None);
+    }
 }
 
 #[cfg(test)]
