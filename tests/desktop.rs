@@ -6178,3 +6178,354 @@ fn tray_unread_popup_and_per_account_context_menu() {
         println!("PASS: tray v4 unread popup (light/dark, click/dblclick, auto-hide) and per-account context menu");
     });
 }
+
+#[test]
+fn wechat_dual_parked_pop_out_preserves_and_reveals_state() {
+    test_desktop("wx-dual-parked-popout", |exe, mock, label| unsafe {
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+        assert_eq!(send(wx1, MOCK_SUB_RENDER, 3, 0), 0);
+        assert_eq!(send(wx2, MOCK_SUB_RENDER, 3, 0), 0);
+        assert!(
+            !FindWindowExW(wx1, null_mut(), w!("MMUIRenderSubWindowHW"), null()).is_null()
+                && !FindWindowExW(wx2, null_mut(), w!("MMUIRenderSubWindowHW"), null()).is_null()
+        );
+
+        let orig_wx2_rect = rect(wx2);
+        let orig_wx2_style = GetWindowLongW(wx2, GWL_STYLE);
+        let orig_wx2_exstyle = GetWindowLongW(wx2, GWL_EXSTYLE);
+        let orig_wx2_size = (
+            orig_wx2_rect.right - orig_wx2_rect.left,
+            orig_wx2_rect.bottom - orig_wx2_rect.top,
+        );
+
+        let client_origin = |w: HWND| -> (i32, i32) {
+            let mut pt = POINT::default();
+            ClientToScreen(w, &mut pt);
+            (pt.x, pt.y)
+        };
+        let last_move = |w: HWND| -> (i32, i32) {
+            let lp = send(w, MOCK_MOVE_INFO, 0, 0);
+            (
+                (lp & 0xffff) as i16 as i32,
+                ((lp >> 16) & 0xffff) as i16 as i32,
+            )
+        };
+        let client_size = |w: HWND| -> (i32, i32) {
+            let mut cr = RECT::default();
+            GetClientRect(w, &mut cr);
+            (cr.right, cr.bottom)
+        };
+        let last_size = |w: HWND| -> (i32, i32) {
+            let lp = send(w, MOCK_SIZE_INFO, 0, 0);
+            (
+                (lp & 0xffff) as u16 as i32,
+                ((lp >> 16) & 0xffff) as u16 as i32,
+            )
+        };
+        let placement_of = |w: HWND| -> WINDOWPLACEMENT {
+            let mut wp = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            assert_ne!(GetWindowPlacement(w, &mut wp), 0);
+            wp
+        };
+        let is_parked = |host: HWND, w: HWND| -> bool {
+            let root = GetAncestor(w, GA_ROOT);
+            !root.is_null() && root != host && !GetParent(w).is_null()
+        };
+
+        write_auto_attach_disabled(exe);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("two wechat discovered", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("both wechat attached", || {
+            GetAncestor(wx1, GA_ROOT) == host || GetAncestor(wx2, GA_ROOT) == host
+        });
+        let find_idx = |target: HWND| -> usize {
+            for i in 0..2 {
+                send(host, WM_APP + 4, i, 0);
+                if in_host(host, target) {
+                    return i;
+                }
+            }
+            panic!("target wechat index not found");
+        };
+        let wx1_idx = find_idx(wx1);
+        let wx2_idx = find_idx(wx2);
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+
+        let click_account_menu_detach = |idx: usize| {
+            let acc_pt = hit_pt(host, 1, idx as isize);
+            assert!(acc_pt >= 0);
+            PostMessageW(host, WM_RBUTTONUP, 0, acc_pt);
+            let mut menu = null_mut();
+            wait_for("account menu open", || {
+                menu = FindWindowW(w!("FocusWindow.Popover"), w!("账号菜单"));
+                !menu.is_null() && IsWindowVisible(menu) != 0
+            });
+            let mr = rect(menu);
+            let cx = (mr.right - mr.left) / 2;
+            let cy = (mr.bottom - mr.top) - px(20);
+            let lp = (((cy as u16) as isize) << 16) | ((cx as u16) as isize);
+            send(menu, WM_LBUTTONUP, 0, lp);
+            wait_for("account menu closed", || IsWindow(menu) == 0);
+        };
+        let pop_via_manage = |idx: usize, w: HWND, pane: HWND, surface: HWND, tag: &str| {
+            PostMessageW(host, WM_COMMAND, 114, 0);
+            let mut manage_dlg = null_mut();
+            wait_for("manage dialog open", || {
+                manage_dlg = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+                !manage_dlg.is_null() && IsWindowVisible(manage_dlg) != 0
+            });
+            let pop_y = 117 + (idx as i32) * 60;
+            let pop_lp = (((px(pop_y) as u16) as isize) << 16) | ((px(344) as u16) as isize);
+            send(manage_dlg, WM_LBUTTONUP, 0, pop_lp);
+            wait_for(tag, || {
+                GetParent(w).is_null()
+                    && (pane.is_null() || IsWindow(pane) == 0)
+                    && (surface.is_null() || IsWindow(surface) == 0)
+            });
+            send(manage_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+            wait_for("manage dialog closed", || IsWindow(manage_dlg) == 0);
+        };
+        let assert_detached_normal = |w: HWND, tag: &str| {
+            assert!(GetParent(w).is_null(), "{tag}: parent must be null");
+            assert_ne!(IsWindowVisible(w), 0, "{tag}: must be visible");
+            assert_eq!(IsIconic(w), 0, "{tag}: must not be minimized");
+            assert_eq!(GetWindowLongW(w, GWL_STYLE), orig_wx2_style, "{tag}: style mismatch");
+            assert_eq!(GetWindowLongW(w, GWL_EXSTYLE), orig_wx2_exstyle, "{tag}: exstyle mismatch");
+            let r = rect(w);
+            assert_eq!(
+                (r.left, r.top, r.right, r.bottom),
+                (
+                    orig_wx2_rect.left,
+                    orig_wx2_rect.top,
+                    orig_wx2_rect.right,
+                    orig_wx2_rect.bottom
+                ),
+                "{tag}: rect mismatch"
+            );
+        };
+        let reattach_and_park = |w: HWND, idx: usize, other: HWND, other_idx: usize| {
+            send(host, WM_APP + 4, idx, 0);
+            send(host, WM_COMMAND, 107, 0);
+            wait_for("wx2 reattached", || GetAncestor(w, GA_ROOT) == host);
+            send(host, WM_APP + 4, other_idx, 0);
+            wait_for("wx2 parked on off-screen surface", || {
+                is_parked(host, w) && in_host(host, other)
+            });
+        };
+
+        // 1a) 正常可见启动且处于 parked 态的第 2 个微信经管理弹窗 Detach 弹出
+        send(host, WM_APP + 4, wx1_idx, 0);
+        wait_for("wx2 parked while wx1 selected (manage)", || {
+            is_parked(host, wx2) && in_host(host, wx1)
+        });
+        let wx2_pane = GetParent(wx2);
+        let wx2_surface = GetAncestor(wx2, GA_ROOT);
+        assert_ne!(wx2_surface, host);
+        send(wx2, MOCK_MOVE_INFO, 3, 0);
+        send(wx2, MOCK_SIZE_INFO, 3, 0);
+        pop_via_manage(wx2_idx, wx2, wx2_pane, wx2_surface, "parked wx2 popped via manage");
+        assert_detached_normal(wx2, "parked manage");
+        assert!(in_host(host, wx1), "wx1 must remain embedded and active");
+        assert_eq!(IsWindow(wx2_pane), 0);
+        assert_eq!(IsWindow(wx2_surface), 0);
+        wait_for("parked wx2 manage detach WM_MOVE/WM_SIZE", || {
+            send(wx2, MOCK_MOVE_INFO, 1, 0) > 0
+                && last_move(wx2) == client_origin(wx2)
+                && send(wx2, MOCK_SIZE_INFO, 1, 0) > 0
+                && last_size(wx2) == client_size(wx2)
+        });
+        let offscreen_move_manage = send(wx2, MOCK_MOVE_INFO, 2, 0);
+        assert_eq!(offscreen_move_manage, 0, "parked manage detach must not send off-screen WM_MOVE");
+
+        // 1b) 正常可见 parked 态第 2 个微信经侧栏右键账号菜单弹出
+        reattach_and_park(wx2, wx2_idx, wx1, wx1_idx);
+        let wx2_pane = GetParent(wx2);
+        let wx2_surface = GetAncestor(wx2, GA_ROOT);
+        send(wx2, MOCK_MOVE_INFO, 3, 0);
+        send(wx2, MOCK_SIZE_INFO, 3, 0);
+        click_account_menu_detach(wx2_idx);
+        wait_for("parked wx2 popped via account menu", || {
+            GetParent(wx2).is_null() && IsWindow(wx2_pane) == 0 && IsWindow(wx2_surface) == 0
+        });
+        assert_detached_normal(wx2, "parked account menu");
+        assert!(in_host(host, wx1), "wx1 must remain embedded after menu detach");
+        wait_for("parked wx2 menu detach WM_MOVE/WM_SIZE", || {
+            send(wx2, MOCK_MOVE_INFO, 1, 0) > 0
+                && last_move(wx2) == client_origin(wx2)
+                && send(wx2, MOCK_SIZE_INFO, 1, 0) > 0
+                && last_size(wx2) == client_size(wx2)
+        });
+        let offscreen_move_menu = send(wx2, MOCK_MOVE_INFO, 2, 0);
+        assert_eq!(offscreen_move_menu, 0, "parked menu detach must not send off-screen WM_MOVE");
+
+        // 1c) 选中 wx2（unpark 后）经 ui::POP (108) 弹出
+        reattach_and_park(wx2, wx2_idx, wx1, wx1_idx);
+        send(host, WM_APP + 4, wx2_idx, 0);
+        wait_for("wx2 unparked before ui::POP", || in_host(host, wx2));
+        let wx2_pane = GetParent(wx2);
+        send(wx2, MOCK_MOVE_INFO, 3, 0);
+        send(wx2, MOCK_SIZE_INFO, 3, 0);
+        send(host, WM_COMMAND, 108, 0);
+        wait_for("wx2 popped via ui::POP", || {
+            GetParent(wx2).is_null() && IsWindow(wx2_pane) == 0
+        });
+        assert_detached_normal(wx2, "ui::POP");
+        wait_for("wx2 ui::POP detach WM_MOVE/WM_SIZE", || {
+            send(wx2, MOCK_MOVE_INFO, 1, 0) > 0
+                && last_move(wx2) == client_origin(wx2)
+                && send(wx2, MOCK_SIZE_INFO, 1, 0) > 0
+                && last_size(wx2) == client_size(wx2)
+        });
+        let offscreen_move_pop = send(wx2, MOCK_MOVE_INFO, 2, 0);
+        assert_eq!(offscreen_move_pop, 0, "unparked ui::POP detach must not send off-screen WM_MOVE");
+
+        // 2a) SW_SHOWMINIMIZED 接入的第 2 个微信：在 parked 态经右键菜单弹出 & 在选中态经 ui::POP 弹出
+        ShowWindow(wx2, SW_SHOWMINIMIZED);
+        wait_for("wx2 SW_SHOWMINIMIZED", || {
+            IsIconic(wx2) != 0 && placement_of(wx2).showCmd == SW_SHOWMINIMIZED as u32
+        });
+        reattach_and_park(wx2, wx2_idx, wx1, wx1_idx);
+        let wx2_pane = GetParent(wx2);
+        let wx2_surface = GetAncestor(wx2, GA_ROOT);
+        let parked_surf_r = rect(wx2_surface);
+        println!(
+            "DIAG SW_SHOWMINIMIZED parked surface={}x{} orig={}x{}",
+            parked_surf_r.right - parked_surf_r.left,
+            parked_surf_r.bottom - parked_surf_r.top,
+            orig_wx2_size.0,
+            orig_wx2_size.1
+        );
+        click_account_menu_detach(wx2_idx);
+        wait_for("min parked wx2 popped via menu", || {
+            GetParent(wx2).is_null() && IsWindow(wx2_pane) == 0 && IsWindow(wx2_surface) == 0
+        });
+        assert_detached_normal(wx2, "SW_SHOWMINIMIZED parked menu");
+
+        ShowWindow(wx2, SW_SHOWMINIMIZED);
+        wait_for("wx2 SW_SHOWMINIMIZED again", || IsIconic(wx2) != 0);
+        send(host, WM_APP + 4, wx2_idx, 0);
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("min wx2 reattached selected", || in_host(host, wx2));
+        let wx2_pane = GetParent(wx2);
+        send(host, WM_COMMAND, 108, 0);
+        wait_for("min selected wx2 popped via ui::POP", || {
+            GetParent(wx2).is_null() && IsWindow(wx2_pane) == 0
+        });
+        assert_detached_normal(wx2, "SW_SHOWMINIMIZED selected ui::POP");
+
+        // 2b) SW_SHOWMINNOACTIVE 接入的第 2 个微信：在 parked 态经管理弹窗弹出 & 在选中态经 ui::POP 弹出
+        ShowWindow(wx2, SW_SHOWMINNOACTIVE);
+        wait_for("wx2 SW_SHOWMINNOACTIVE", || IsIconic(wx2) != 0);
+        let minna_cmd = placement_of(wx2).showCmd;
+        println!("DIAG SW_SHOWMINNOACTIVE GetWindowPlacement.showCmd={minna_cmd}");
+        reattach_and_park(wx2, wx2_idx, wx1, wx1_idx);
+        let wx2_pane = GetParent(wx2);
+        let wx2_surface = GetAncestor(wx2, GA_ROOT);
+        pop_via_manage(
+            wx2_idx,
+            wx2,
+            wx2_pane,
+            wx2_surface,
+            "minna parked wx2 popped via manage",
+        );
+        assert_detached_normal(wx2, "SW_SHOWMINNOACTIVE parked manage");
+
+        ShowWindow(wx2, SW_SHOWMINNOACTIVE);
+        wait_for("wx2 SW_SHOWMINNOACTIVE again", || IsIconic(wx2) != 0);
+        send(host, WM_APP + 4, wx2_idx, 0);
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("minna wx2 reattached selected", || in_host(host, wx2));
+        let wx2_pane = GetParent(wx2);
+        send(host, WM_COMMAND, 108, 0);
+        wait_for("minna selected wx2 popped via ui::POP", || {
+            GetParent(wx2).is_null() && IsWindow(wx2_pane) == 0
+        });
+        assert_detached_normal(wx2, "SW_SHOWMINNOACTIVE selected ui::POP");
+
+        // 2c) SW_HIDE 状态无法被接入（discover/attach 会过滤 IsWindowVisible == 0 的隐藏态窗口）
+        ShowWindow(wx2, SW_HIDE);
+        wait_for("wx2 hidden", || IsWindowVisible(wx2) == 0);
+        send(host, WM_COMMAND, 109, 0);
+        thread::sleep(Duration::from_millis(120));
+        assert!(GetParent(wx2).is_null(), "SW_HIDE wechat must not be attached");
+        assert_eq!(IsWindowVisible(wx2), 0);
+        ShowWindow(wx2, SW_SHOWNORMAL);
+        wait_for("wx2 visible again after SW_HIDE check", || IsWindowVisible(wx2) != 0);
+        send(host, WM_COMMAND, 103, 0); // ui::SCAN
+        wait_for("wx2 rediscovered", || list_count(host) == 2);
+        let find_listed_idx = |target: HWND| -> usize {
+            for i in 0..2 {
+                if send(host, QUERY_STATE, 7, i as isize) as HWND == target {
+                    return i;
+                }
+            }
+            panic!("target wechat not found in sidebar");
+        };
+        let wx1_idx = find_listed_idx(wx1);
+        let wx2_idx = find_listed_idx(wx2);
+
+        // 3) 先最大化再最小化（WPF_RESTORETOMAXIMIZED）接入的第 2 个微信弹出：在 parked 态经右键菜单弹出 & 在选中态经 ui::POP 弹出
+        send(wx2, MOCK_MAXIMIZE, 0, 0);
+        wait_for("wx2 maximized", || IsZoomed(wx2) != 0);
+        send(wx2, MOCK_MINIMIZE, 0, 0);
+        wait_for("wx2 minimized from maximized", || {
+            IsIconic(wx2) != 0 && (placement_of(wx2).flags & WPF_RESTORETOMAXIMIZED) != 0
+        });
+        reattach_and_park(wx2, wx2_idx, wx1, wx1_idx);
+        let wx2_pane = GetParent(wx2);
+        let wx2_surface = GetAncestor(wx2, GA_ROOT);
+        click_account_menu_detach(wx2_idx);
+        wait_for("max-min parked wx2 popped via menu", || {
+            GetParent(wx2).is_null() && IsWindow(wx2_pane) == 0 && IsWindow(wx2_surface) == 0
+        });
+        assert_ne!(IsWindowVisible(wx2), 0);
+        assert_eq!(IsIconic(wx2), 0);
+        assert_ne!(IsZoomed(wx2), 0, "WPF_RESTORETOMAXIMIZED parked wx2 must restore maximized");
+
+        send(wx2, MOCK_MINIMIZE, 0, 0);
+        wait_for("wx2 minimized from maximized again", || {
+            IsIconic(wx2) != 0 && (placement_of(wx2).flags & WPF_RESTORETOMAXIMIZED) != 0
+        });
+        send(host, WM_APP + 4, wx2_idx, 0);
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("max-min wx2 reattached selected", || in_host(host, wx2));
+        let wx2_pane = GetParent(wx2);
+        send(host, WM_COMMAND, 108, 0);
+        wait_for("max-min selected wx2 popped via ui::POP", || {
+            GetParent(wx2).is_null() && IsWindow(wx2_pane) == 0
+        });
+        assert_ne!(IsWindowVisible(wx2), 0);
+        assert_eq!(IsIconic(wx2), 0);
+        assert_ne!(IsZoomed(wx2), 0, "WPF_RESTORETOMAXIMIZED selected wx2 must restore maximized");
+
+        // 4) 退出释放（reveal = false）仍保留最小化语义
+        ShowWindow(wx2, SW_RESTORE);
+        send(wx2, MOCK_MINIMIZE, 0, 0);
+        wait_for("wx2 minimized before exit", || IsIconic(wx2) != 0);
+        send(host, WM_APP + 4, wx2_idx, 0);
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("wx2 reattached before exit", || GetAncestor(wx2, GA_ROOT) == host);
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        assert!(GetParent(wx2).is_null() && IsIconic(wx2) != 0);
+        assert!(GetParent(wx1).is_null());
+
+        PostMessageW(wx1, WM_CLOSE, 0, 0);
+        PostMessageW(wx2, WM_CLOSE, 0, 0);
+        drop(wx1_proc);
+        drop(wx2_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: dual wechat parked pop-out preserves normal state, reveals minimized/minnoactive/max-min, rejects SW_HIDE, and exit keeps minimized restore");
+    });
+}
