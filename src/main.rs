@@ -3381,6 +3381,12 @@ impl App {
                     7 => vis
                         .get(lp as usize)
                         .map_or(0, |&i| self.clients[i].hwnd as isize),
+                    8 => RENDER.with(|c| {
+                        c.try_borrow()
+                            .ok()
+                            .and_then(|s| s.as_ref().map(|r| r.canvas.is_dcomp_active() as isize))
+                            .unwrap_or(0)
+                    }),
                     _ => 0,
                 };
                 return Some(res);
@@ -3867,6 +3873,14 @@ impl App {
                 return None;
             }
             WM_DISPLAYCHANGE => {
+                RENDER.with(|cell| {
+                    if let Ok(mut s) = cell.try_borrow_mut() {
+                        if let Some(r) = s.as_mut() {
+                            r.canvas.mark_dcomp_monitor_dirty();
+                        }
+                    }
+                });
+                InvalidateRect(w, null(), 0);
                 PostMessageW(w, RESIZE, 0, 0);
                 return None;
             }
@@ -3890,6 +3904,13 @@ impl App {
                     r.bottom - r.top,
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
+                RENDER.with(|cell| {
+                    if let Ok(mut s) = cell.try_borrow_mut() {
+                        if let Some(r) = s.as_mut() {
+                            r.canvas.mark_dcomp_monitor_dirty();
+                        }
+                    }
+                });
                 self.layout_inner(false);
                 self.taskbar_badge.reapply(w, self.total_unread());
             }
@@ -4780,7 +4801,7 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                     if let Some(r) = state.as_mut() {
                         let view = r.view.clone();
                         let layout = r.layout.clone();
-                        r.canvas.paint_host(w, wp as _, &view, &layout, false);
+                        r.canvas.paint_host_dc(w, wp as _, &view, &layout, false);
                     }
                 }
             });
@@ -4837,6 +4858,7 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                     5 => r.layout.side_px as isize,
                     6 => r.layout.embed.top as isize,
                     7 => r.vis_hwnds.get(lp as usize).copied().unwrap_or(0) as isize,
+                    8 => r.canvas.is_dcomp_active() as isize,
                     _ => 0,
                 };
                 Some(v)
@@ -5017,7 +5039,7 @@ unsafe fn run() {
         PostMessageW(existing, WM_COMMAND, desktop::OPEN, 0);
         return;
     }
-    let Ok(canvas) = ui::Canvas::new() else {
+    let Ok(mut canvas) = ui::Canvas::new() else {
         alert(null_mut(), "Direct2D 初始化失败。");
         return;
     };
@@ -5073,6 +5095,7 @@ unsafe fn run() {
         0,
         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
     );
+    canvas.enable_dcomp_for_host(host);
     let maximized = settings.maximized;
     let is_updated = startup_args.updated_from.is_some();
     let mut app = App::new(host, canvas, settings, startup_args);

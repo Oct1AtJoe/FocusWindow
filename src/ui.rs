@@ -1,11 +1,14 @@
 use super::*;
 use client::{Client, Kind};
 use std::collections::HashMap;
-use windows::core::{w as ws, Result};
+use windows::core::{w as ws, Interface, Result};
 use windows::Win32::Graphics::{
     Direct2D::{Common::*, *},
+    Direct3D::*,
+    Direct3D11::*,
+    DirectComposition::*,
     DirectWrite::*,
-    Dxgi::Common::*,
+    Dxgi::{Common::*, *},
 };
 use windows_sys::Win32::UI::{
     Controls::{EM_SETLIMITTEXT, WM_MOUSELEAVE},
@@ -303,7 +306,7 @@ unsafe fn build_platform_vectors(factory: &ID2D1Factory) -> Option<PlatformVecto
     })
 }
 
-unsafe fn build_platform_gradients(dc: &ID2D1DCRenderTarget) -> Option<PlatformGradients> {
+unsafe fn build_platform_gradients(dc: &ID2D1RenderTarget) -> Option<PlatformGradients> {
     let green_stops = [
         D2D1_GRADIENT_STOP { position: 0.06, color: color(0x05CD66) },
         D2D1_GRADIENT_STOP { position: 0.22, color: color(0x0DD068) },
@@ -1186,38 +1189,421 @@ pub struct HostView {
 
 // 字体索引常量
 pub(crate) const F_SUB: usize = 0;       // 12.5 常规 左对齐
-pub(crate) const F_ACC: usize = 1;       // 15.0 半粗 左对齐
+pub(crate) const F_ACC: usize = 1;       // 15.0 常规 左对齐（YaHei UI 无原生 600）
 const F_ACC_BOLD: usize = 2;             // 15.0 粗体 左对齐
 pub(crate) const F_MENU: usize = 3;      // 14.0 半粗 左对齐
 pub(crate) const F_BTN: usize = 4;       // 14.0 半粗 居中
 const F_HERO: usize = 5;                 // 21.0 粗体 居中
 pub(crate) const F_SUB_C: usize = 6;     // 13.5 常规 居中
-const F_TITLE: usize = 7;                // 16.0 半粗 左对齐
+const F_TITLE: usize = 7;                // 16.0 常规 左对齐（YaHei UI 无原生 600）
 const F_AVATAR: usize = 8;               // 14.5 半粗 居中
 const F_BADGE: usize = 9;                // 11.5 粗体 居中
 pub(crate) const F_HEAD: usize = 10;     // 18.0 半粗 左对齐
 const F_TINY_C: usize = 11;              // 11.0 半粗 居中
 
+pub(crate) fn is_default_desktop_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Default")
+}
+
+pub(crate) fn dcomp_disabled_by_env(val: Option<&std::ffi::OsStr>) -> bool {
+    matches!(val.and_then(|v| v.to_str()).map(str::trim), Some("1"))
+}
+
+pub(crate) unsafe fn current_desktop_name() -> Option<String> {
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+    };
+    let desk = GetThreadDesktop(windows_sys::Win32::System::Threading::GetCurrentThreadId());
+    if desk.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 128];
+    let mut needed = 0u32;
+    if GetUserObjectInformationW(
+        desk as _,
+        UOI_NAME,
+        buf.as_mut_ptr().cast(),
+        (buf.len() * 2) as u32,
+        &mut needed,
+    ) == 0
+    {
+        return None;
+    }
+    let units = (needed as usize / 2).min(buf.len());
+    let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+
+unsafe fn should_enable_dcomp() -> bool {
+    !dcomp_disabled_by_env(std::env::var_os("MOW_DISABLE_DCOMP").as_deref())
+        && current_desktop_name().is_some_and(|n| is_default_desktop_name(&n))
+}
+
+unsafe fn desired_surface_size(cw: i32, ch: i32, max_dim: u32) -> Option<(u32, u32)> {
+    unsafe extern "system" fn mon_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        data: isize,
+    ) -> i32 {
+        let out = &mut *(data as *mut (i32, i32));
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            out.0 = out.0.max(mi.rcMonitor.right - mi.rcMonitor.left);
+            out.1 = out.1.max(mi.rcMonitor.bottom - mi.rcMonitor.top);
+        }
+        1
+    }
+    let mut max_mon = (0i32, 0i32);
+    EnumDisplayMonitors(
+        null_mut(),
+        null(),
+        Some(mon_cb),
+        (&mut max_mon as *mut (i32, i32)) as isize,
+    );
+    let w = max_mon.0.max(cw).max(1) as u32;
+    let h = max_mon.1.max(ch).max(1) as u32;
+    if w > max_dim || h > max_dim {
+        return None;
+    }
+    Some((w, h))
+}
+
+struct TargetCache {
+    brush: ID2D1SolidColorBrush,
+    gradients: Option<PlatformGradients>,
+    avatars: HashMap<(String, u32), Option<ID2D1Bitmap>>,
+    mem_avatars: HashMap<(usize, u32), (std::sync::Weak<client::Avatar>, ID2D1Bitmap)>,
+    scaled_app_icons: std::cell::RefCell<HashMap<u32, ID2D1Bitmap>>,
+}
+
+impl TargetCache {
+    unsafe fn new(rt: &ID2D1RenderTarget) -> Result<Self> {
+        let brush = rt.CreateSolidColorBrush(&color(0), None)?;
+        let gradients = build_platform_gradients(rt);
+        Ok(Self {
+            brush,
+            gradients,
+            avatars: HashMap::new(),
+            mem_avatars: HashMap::new(),
+            scaled_app_icons: std::cell::RefCell::new(HashMap::new()),
+        })
+    }
+}
+
+struct DCompSurface {
+    _d3d: ID3D11Device,
+    _d2d_device: ID2D1Device,
+    d2d_dc: ID2D1DeviceContext,
+    device: IDCompositionDevice,
+    target: IDCompositionTarget,
+    visual: IDCompositionVisual,
+    surface: IDCompositionSurface,
+    cache: TargetCache,
+    max_dim: u32,
+    surf_w: u32,
+    surf_h: u32,
+    filled_frame: Option<u32>,
+    dirty_outer: bool,
+    monitor_dirty: bool,
+}
+
+impl Drop for DCompSurface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.target.SetRoot(None);
+            let _ = self.device.Commit();
+        }
+    }
+}
+
+impl DCompSurface {
+    unsafe fn create_d3d_device() -> Result<ID3D11Device> {
+        for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+            let mut dev = None;
+            if D3D11CreateDevice(
+                None,
+                driver,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )
+            .is_ok()
+            {
+                if let Some(d) = dev {
+                    return Ok(d);
+                }
+            }
+        }
+        Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+            0x80004005u32 as i32,
+        )))
+    }
+
+    unsafe fn set_translation(&self, tx: f32, ty: f32) {
+        let mut xf = Default::default();
+        self.d2d_dc.GetTransform(&mut xf);
+        xf.M11 = 1.0;
+        xf.M12 = 0.0;
+        xf.M21 = 0.0;
+        xf.M22 = 1.0;
+        xf.M31 = tx;
+        xf.M32 = ty;
+        self.d2d_dc.SetTransform(&xf);
+    }
+
+    unsafe fn new(factory: &ID2D1Factory, host: HWND) -> Option<Self> {
+        let r = rect(host);
+        let d3d = Self::create_d3d_device().ok()?;
+        let fl = d3d.GetFeatureLevel();
+        let max_dim = if fl.0 >= D3D_FEATURE_LEVEL_11_0.0 {
+            16384
+        } else if fl.0 >= D3D_FEATURE_LEVEL_10_0.0 {
+            8192
+        } else if fl.0 >= D3D_FEATURE_LEVEL_9_3.0 {
+            4096
+        } else {
+            2048
+        };
+        let (surf_w, surf_h) = desired_surface_size(r.right, r.bottom, max_dim)?;
+        let dxgi: IDXGIDevice = d3d.cast().ok()?;
+        let f1: ID2D1Factory1 = factory.cast().ok()?;
+        let d2d_device = f1.CreateDevice(&dxgi).ok()?;
+        let d2d_dc = d2d_device
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            .ok()?;
+        d2d_dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        let cache = TargetCache::new(&d2d_dc).ok()?;
+        let device: IDCompositionDevice = DCompositionCreateDevice(&dxgi).ok()?;
+        let target = device
+            .CreateTargetForHwnd(windows::Win32::Foundation::HWND(host), false)
+            .ok()?;
+        let visual = device.CreateVisual().ok()?;
+        let surface = device
+            .CreateSurface(
+                surf_w,
+                surf_h,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED,
+            )
+            .ok()?;
+        visual.SetContent(&surface).ok()?;
+        target.SetRoot(&visual).ok()?;
+        device.Commit().ok()?;
+        Some(Self {
+            _d3d: d3d,
+            _d2d_device: d2d_device,
+            d2d_dc,
+            device,
+            target,
+            visual,
+            surface,
+            cache,
+            max_dim,
+            surf_w,
+            surf_h,
+            filled_frame: None,
+            dirty_outer: false,
+            monitor_dirty: false,
+        })
+    }
+
+    unsafe fn ensure_size(&mut self, cw: i32, ch: i32) -> Result<()> {
+        let need_grow = cw > self.surf_w as i32 || ch > self.surf_h as i32;
+        if !need_grow && !self.monitor_dirty {
+            return Ok(());
+        }
+        let Some((want_w, want_h)) = desired_surface_size(cw, ch, self.max_dim) else {
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x80070057u32 as i32,
+            )));
+        };
+        self.monitor_dirty = false;
+        if want_w == self.surf_w && want_h == self.surf_h {
+            return Ok(());
+        }
+        let new_surf = self.device.CreateSurface(
+            want_w,
+            want_h,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_ALPHA_MODE_PREMULTIPLIED,
+        )?;
+        self.visual.SetContent(&new_surf)?;
+        self.surface = new_surf;
+        self.surf_w = want_w;
+        self.surf_h = want_h;
+        self.filled_frame = None;
+        self.dirty_outer = false;
+        Ok(())
+    }
+
+    unsafe fn fill_surface_frame(&mut self, rgb: u32) -> Result<()> {
+        let mut offset = windows::Win32::Foundation::POINT::default();
+        let dxgi_surf: IDXGISurface = self.surface.BeginDraw(None, &mut offset)?;
+        let res = (|| -> Result<()> {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let target_bmp = self
+                .d2d_dc
+                .CreateBitmapFromDxgiSurface(&dxgi_surf, Some(&props))?;
+            self.d2d_dc.SetTarget(&target_bmp);
+            self.d2d_dc.SetDpi(96.0, 96.0);
+            self.set_translation(0.0, 0.0);
+            self.d2d_dc.BeginDraw();
+            let rect_f = D2D_RECT_F {
+                left: offset.x as f32,
+                top: offset.y as f32,
+                right: (offset.x as u32 + self.surf_w) as f32,
+                bottom: (offset.y as u32 + self.surf_h) as f32,
+            };
+            self.d2d_dc
+                .PushAxisAlignedClip(&rect_f, D2D1_ANTIALIAS_MODE_ALIASED);
+            self.cache.brush.SetColor(&color(rgb));
+            self.d2d_dc.FillRectangle(&rect_f, &self.cache.brush);
+            self.d2d_dc.PopAxisAlignedClip();
+            let end_res = self.d2d_dc.EndDraw(None, None);
+            self.d2d_dc.SetTarget(None);
+            end_res
+        })();
+        let surf_res = self.surface.EndDraw();
+        res.and(surf_res)?;
+        self.filled_frame = Some(rgb);
+        self.dirty_outer = false;
+        Ok(())
+    }
+
+    unsafe fn begin_region(
+        &mut self,
+        update_w: i32,
+        update_h: i32,
+        dpi_f: f32,
+        frame_rgb: u32,
+    ) -> Result<(IDXGISurface, ID2D1Bitmap1)> {
+        let update_rect = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: update_w,
+            bottom: update_h,
+        };
+        let mut offset = windows::Win32::Foundation::POINT::default();
+        let dxgi_surf: IDXGISurface = self.surface.BeginDraw(Some(&update_rect), &mut offset)?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi_f,
+            dpiY: dpi_f,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let target_bmp = match self
+            .d2d_dc
+            .CreateBitmapFromDxgiSurface(&dxgi_surf, Some(&props))
+        {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = self.surface.EndDraw();
+                return Err(e);
+            }
+        };
+        let scale = 96.0 / dpi_f;
+        self.d2d_dc.SetTarget(&target_bmp);
+        self.d2d_dc.SetDpi(dpi_f, dpi_f);
+        self.set_translation(0.0, 0.0);
+        self.d2d_dc.BeginDraw();
+        // 严格裁剪在本次 BeginDraw 分配的图集子矩形内，避免 Clear/描边越界污染共享图集。
+        self.d2d_dc.PushAxisAlignedClip(
+            &D2D_RECT_F {
+                left: offset.x as f32 * scale,
+                top: offset.y as f32 * scale,
+                right: (offset.x + update_w) as f32 * scale,
+                bottom: (offset.y + update_h) as f32 * scale,
+            },
+            D2D1_ANTIALIAS_MODE_ALIASED,
+        );
+        self.set_translation(offset.x as f32 * scale, offset.y as f32 * scale);
+        self.cache.brush.SetColor(&color(frame_rgb));
+        self.d2d_dc.FillRectangle(
+            &D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: update_w as f32 * scale,
+                bottom: update_h as f32 * scale,
+            },
+            &self.cache.brush,
+        );
+        Ok((dxgi_surf, target_bmp))
+    }
+
+    unsafe fn end_region(&mut self, dxgi_surf: IDXGISurface, target_bmp: ID2D1Bitmap1) -> Result<()> {
+        self.d2d_dc.PopAxisAlignedClip();
+        self.set_translation(0.0, 0.0);
+        let end_res = self.d2d_dc.EndDraw(None, None);
+        self.d2d_dc.SetTarget(None);
+        drop(target_bmp);
+        drop(dxgi_surf);
+        let surf_res = self.surface.EndDraw();
+        end_res.and(surf_res)?;
+        self.device.Commit()
+    }
+}
+
 pub struct Canvas {
     factory: ID2D1Factory,
     write: IDWriteFactory,
     dc: ID2D1DCRenderTarget,
-    brush: ID2D1SolidColorBrush,
+    dc_cache: TargetCache,
+    dcomp: Option<DCompSurface>,
+    dcomp_retried: bool,
+    active_dcomp: std::cell::Cell<bool>,
     dashed: Option<ID2D1StrokeStyle>,
     fonts: Vec<IDWriteTextFormat>,
-    avatars: HashMap<(String, u32), Option<ID2D1Bitmap>>,
-    mem_avatars: HashMap<(usize, u32), (std::sync::Weak<client::Avatar>, ID2D1Bitmap)>,
-    scaled_app_icons: std::cell::RefCell<HashMap<u32, ID2D1Bitmap>>,
     vectors: Option<PlatformVectors>,
-    gradients: Option<PlatformGradients>,
     current_dpi: std::cell::Cell<u32>,
 }
 
 impl Canvas {
+    #[inline]
+    fn active_target(&self) -> (&ID2D1RenderTarget, &TargetCache) {
+        if self.active_dcomp.get() {
+            if let Some(d) = &self.dcomp {
+                return (&d.d2d_dc, &d.cache);
+            }
+        }
+        (&self.dc, &self.dc_cache)
+    }
+
+    #[inline]
+    fn active_target_mut(&mut self) -> (&ID2D1RenderTarget, &mut TargetCache) {
+        if self.active_dcomp.get() {
+            if let Some(d) = &mut self.dcomp {
+                return (&d.d2d_dc, &mut d.cache);
+            }
+        }
+        (&self.dc, &mut self.dc_cache)
+    }
+
     unsafe fn app_icon_bitmap_for(&self, dip_size: f32) -> Option<ID2D1Bitmap> {
         let dpi = self.current_dpi.get().max(96) as f32;
         let phys = ((dip_size * dpi / 96.0).round() as u32).clamp(16, 256);
-        if let Some(bmp) = self.scaled_app_icons.borrow().get(&phys) {
+        let (rt, cache) = self.active_target();
+        if let Some(bmp) = cache.scaled_app_icons.borrow().get(&phys) {
             return Some(bmp.clone());
         }
         let (sw, sh, raw) = cached_app_icon()?;
@@ -1240,8 +1626,7 @@ impl Canvas {
             dpiX: 96.0,
             dpiY: 96.0,
         };
-        let bmp = self
-            .dc
+        let bmp = rt
             .CreateBitmap(
                 D2D_SIZE_U { width: bw, height: bh },
                 Some(pixels.as_ptr().cast()),
@@ -1249,17 +1634,17 @@ impl Canvas {
                 &props,
             )
             .ok()?;
-        let mut cache = self.scaled_app_icons.borrow_mut();
-        if cache.len() >= 16 {
-            cache.clear();
+        let mut icons = cache.scaled_app_icons.borrow_mut();
+        if icons.len() >= 16 {
+            icons.clear();
         }
-        cache.insert(phys, bmp.clone());
+        icons.insert(phys, bmp.clone());
         Some(bmp)
     }
 
     unsafe fn create_target(
         factory: &ID2D1Factory,
-    ) -> Result<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)> {
+    ) -> Result<(ID2D1DCRenderTarget, TargetCache)> {
         let target = D2D1_RENDER_TARGET_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1268,13 +1653,14 @@ impl Canvas {
             ..Default::default()
         };
         let dc = factory.CreateDCRenderTarget(&target)?;
-        let brush = dc.CreateSolidColorBrush(&color(0), None)?;
-        Ok((dc, brush))
+        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        let cache = TargetCache::new(&dc)?;
+        Ok((dc, cache))
     }
 
     pub unsafe fn new() -> Result<Self> {
         let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        let (dc, brush) = Self::create_target(&factory)?;
+        let (dc, dc_cache) = Self::create_target(&factory)?;
         let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
         let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
             startCap: D2D1_CAP_STYLE_ROUND,
@@ -1289,13 +1675,13 @@ impl Canvas {
 
         let specs = [
             (12.5, DWRITE_FONT_WEIGHT_NORMAL, false, true),    // F_SUB
-            (15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true), // F_ACC
+            (15.0, DWRITE_FONT_WEIGHT_NORMAL, false, true),    // F_ACC
             (15.0, DWRITE_FONT_WEIGHT_BOLD, false, true),      // F_ACC_BOLD
             (14.0, DWRITE_FONT_WEIGHT_MEDIUM, false, true),    // F_MENU
             (14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false), // F_BTN
             (21.0, DWRITE_FONT_WEIGHT_BOLD, true, false),      // F_HERO
             (13.5, DWRITE_FONT_WEIGHT_NORMAL, true, false),    // F_SUB_C
-            (16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true), // F_TITLE
+            (16.0, DWRITE_FONT_WEIGHT_NORMAL, false, true),    // F_TITLE
             (14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, true, false), // F_AVATAR
             (11.5, DWRITE_FONT_WEIGHT_BOLD, true, false),      // F_BADGE
             (18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, false, true), // F_HEAD
@@ -1330,21 +1716,39 @@ impl Canvas {
             fonts.push(font);
         }
         let vectors = build_platform_vectors(&factory);
-        let gradients = build_platform_gradients(&dc);
         Ok(Self {
             factory,
             write,
             dc,
-            brush,
+            dc_cache,
+            dcomp: None,
+            dcomp_retried: false,
+            active_dcomp: std::cell::Cell::new(false),
             dashed,
             fonts,
-            avatars: HashMap::new(),
-            mem_avatars: HashMap::new(),
-            scaled_app_icons: std::cell::RefCell::new(HashMap::new()),
             vectors,
-            gradients,
             current_dpi: std::cell::Cell::new(96),
         })
+    }
+
+    pub unsafe fn enable_dcomp_for_host(&mut self, host: HWND) -> bool {
+        if !should_enable_dcomp() {
+            self.dcomp = None;
+            return false;
+        }
+        self.dcomp_retried = false;
+        self.dcomp = DCompSurface::new(&self.factory, host);
+        self.dcomp.is_some()
+    }
+
+    pub fn is_dcomp_active(&self) -> bool {
+        self.dcomp.is_some()
+    }
+
+    pub fn mark_dcomp_monitor_dirty(&mut self) {
+        if let Some(d) = &mut self.dcomp {
+            d.monitor_dirty = true;
+        }
     }
 
     pub(crate) unsafe fn begin(&self, dc: HDC, r: RECT, dpi: u32) -> bool {
@@ -1378,13 +1782,9 @@ impl Canvas {
     pub(crate) unsafe fn finish(&mut self, w: HWND) {
         if let Err(err) = self.dc.EndDraw(None, None) {
             if err.code() == D2DERR_RECREATE_TARGET {
-                if let Ok((dc, brush)) = Self::create_target(&self.factory) {
-                    self.gradients = build_platform_gradients(&dc);
+                if let Ok((dc, dc_cache)) = Self::create_target(&self.factory) {
                     self.dc = dc;
-                    self.brush = brush;
-                    self.avatars.clear();
-                    self.mem_avatars.clear();
-                    self.scaled_app_icons.borrow_mut().clear();
+                    self.dc_cache = dc_cache;
                     InvalidateRect(w, null(), 0);
                 }
             }
@@ -1395,7 +1795,8 @@ impl Canvas {
         let dpi = self.current_dpi.get().max(96) as f32;
         let dim = ((dip_size * dpi / 96.0).round() as u32).clamp(32, 128);
         let key = (path.to_owned(), dim);
-        if let Some(entry) = self.avatars.get(&key) {
+        let (rt, cache) = self.active_target_mut();
+        if let Some(entry) = cache.avatars.get(&key) {
             return entry.clone();
         }
         let bmp = load_circular_avatar_bgra(path, dim).and_then(|bytes| {
@@ -1407,19 +1808,18 @@ impl Canvas {
                 dpiX: 96.0,
                 dpiY: 96.0,
             };
-            self.dc
-                .CreateBitmap(
-                    D2D_SIZE_U { width: dim, height: dim },
-                    Some(bytes.as_ptr().cast()),
-                    dim * 4,
-                    &props,
-                )
-                .ok()
+            rt.CreateBitmap(
+                D2D_SIZE_U { width: dim, height: dim },
+                Some(bytes.as_ptr().cast()),
+                dim * 4,
+                &props,
+            )
+            .ok()
         });
-        if self.avatars.len() >= 32 {
-            self.avatars.clear();
+        if cache.avatars.len() >= 32 {
+            cache.avatars.clear();
         }
-        self.avatars.insert(key, bmp.clone());
+        cache.avatars.insert(key, bmp.clone());
         bmp
     }
 
@@ -1428,7 +1828,8 @@ impl Canvas {
         let bw = ((dip_size * dpi / 96.0).round() as u32).clamp(32, 160);
         // 弱引用保留分配地址，旧图释放后新头像无法复用仍在缓存中的地址。
         let key = (std::sync::Arc::as_ptr(avatar) as usize, bw);
-        if let Some((_, bmp)) = self.mem_avatars.get(&key) {
+        let (rt, cache) = self.active_target_mut();
+        if let Some((_, bmp)) = cache.mem_avatars.get(&key) {
             return Some(bmp.clone());
         }
         let pixels = avatar.circle(bw as usize);
@@ -1440,8 +1841,7 @@ impl Canvas {
             dpiX: 96.0,
             dpiY: 96.0,
         };
-        let bmp = self
-            .dc
+        let bmp = rt
             .CreateBitmap(
                 D2D_SIZE_U { width: bw, height: bw },
                 Some(pixels.as_ptr().cast()),
@@ -1449,11 +1849,11 @@ impl Canvas {
                 &props,
             )
             .ok()?;
-        if self.mem_avatars.len() >= 32 {
-            self.mem_avatars.clear();
+        if cache.mem_avatars.len() >= 32 {
+            cache.mem_avatars.clear();
         }
-        self.mem_avatars.retain(|_, (src, _)| src.strong_count() != 0);
-        self.mem_avatars.insert(key, (std::sync::Arc::downgrade(avatar), bmp.clone()));
+        cache.mem_avatars.retain(|_, (src, _)| src.strong_count() != 0);
+        cache.mem_avatars.insert(key, (std::sync::Arc::downgrade(avatar), bmp.clone()));
         Some(bmp)
     }
 
@@ -1462,8 +1862,9 @@ impl Canvas {
         if w <= 0.0 || h <= 0.0 || alpha <= 0.01 {
             return;
         }
-        self.brush.SetColor(&color_a(rgb, alpha));
-        self.dc.DrawText(
+        let (rt, cache) = self.active_target();
+        cache.brush.SetColor(&color_a(rgb, alpha));
+        rt.DrawText(
             &s.encode_utf16().collect::<Vec<_>>(),
             &self.fonts[font],
             &D2D_RECT_F {
@@ -1472,14 +1873,14 @@ impl Canvas {
                 right: x + w,
                 bottom: y + h,
             },
-            &self.brush,
+            &cache.brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
         );
     }
 
     pub(crate) unsafe fn clear(&self, rgb: u32) {
-        self.dc.Clear(Some(&color(rgb)));
+        self.active_target().0.Clear(Some(&color(rgb)));
     }
 
     pub(crate) unsafe fn measure_text(&self, s: &str, font: usize) -> f32 {
@@ -1499,8 +1900,9 @@ impl Canvas {
     unsafe fn fill_a(&self, box_: [f32; 4], radius: f32, rgb: u32, alpha: f32) {
         let [x, y, w, h] = box_;
         let rad = radius.min(w / 2.0).min(h / 2.0).max(0.0);
-        self.brush.SetColor(&color_a(rgb, alpha));
-        self.dc.FillRoundedRectangle(
+        let (rt, cache) = self.active_target();
+        cache.brush.SetColor(&color_a(rgb, alpha));
+        rt.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: x,
@@ -1511,7 +1913,7 @@ impl Canvas {
                 radiusX: rad,
                 radiusY: rad,
             },
-            &self.brush,
+            &cache.brush,
         );
     }
 
@@ -1522,8 +1924,9 @@ impl Canvas {
     unsafe fn stroke_a(&self, box_: [f32; 4], radius: f32, width: f32, rgb: u32, alpha: f32) {
         let [x, y, w, h] = box_;
         let rad = radius.min(w / 2.0).min(h / 2.0).max(0.0);
-        self.brush.SetColor(&color_a(rgb, alpha));
-        self.dc.DrawRoundedRectangle(
+        let (rt, cache) = self.active_target();
+        cache.brush.SetColor(&color_a(rgb, alpha));
+        rt.DrawRoundedRectangle(
             &D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: x,
@@ -1534,7 +1937,7 @@ impl Canvas {
                 radiusX: rad,
                 radiusY: rad,
             },
-            &self.brush,
+            &cache.brush,
             width,
             None,
         );
@@ -1545,14 +1948,15 @@ impl Canvas {
     }
 
     pub(crate) unsafe fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, rgb: u32) {
-        self.brush.SetColor(&color(rgb));
+        let (rt, cache) = self.active_target();
+        cache.brush.SetColor(&color(rgb));
         let mut p0 = D2D1_ELLIPSE::default().point;
         p0.X = x1;
         p0.Y = y1;
         let mut p1 = D2D1_ELLIPSE::default().point;
         p1.X = x2;
         p1.Y = y2;
-        self.dc.DrawLine(p0, p1, &self.brush, width, None);
+        rt.DrawLine(p0, p1, &cache.brush, width, None);
     }
 
     pub(crate) unsafe fn dot(&self, cx: f32, cy: f32, radius: f32, rgb: u32) {
@@ -1568,8 +1972,9 @@ impl Canvas {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        self.brush.SetColor(&color(rgb));
-        self.dc.DrawText(
+        let (rt, cache) = self.active_target();
+        cache.brush.SetColor(&color(rgb));
+        rt.DrawText(
             &s.encode_utf16().collect::<Vec<_>>(),
             &self.fonts[font],
             &D2D_RECT_F {
@@ -1578,7 +1983,7 @@ impl Canvas {
                 right: x + w,
                 bottom: y + h,
             },
-            &self.brush,
+            &cache.brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
         );
@@ -1634,41 +2039,42 @@ impl Canvas {
 
     pub(crate) unsafe fn draw_platform_badge(&self, x: f32, y: f32, size: f32, kind: Kind) {
         if let Some(vec) = &self.vectors {
+            let (rt, cache) = self.active_target();
             let mut prev = Default::default();
-            self.dc.GetTransform(&mut prev);
+            rt.GetTransform(&mut prev);
             let mut xf = prev;
             let s = size / 50.0;
             xf.M11 = s;
             xf.M12 = 0.0;
             xf.M21 = 0.0;
             xf.M22 = s;
-            xf.M31 = x;
-            xf.M32 = y;
-            self.dc.SetTransform(&xf);
+            xf.M31 = prev.M31 + x;
+            xf.M32 = prev.M32 + y;
+            rt.SetTransform(&xf);
             match kind {
                 Kind::WeChat => {
-                    if let Some(grad) = &self.gradients {
-                        self.dc.FillGeometry(&vec.wx_green, &grad.wx_green, None);
-                        self.dc.FillGeometry(&vec.wx_white, &grad.wx_white, None);
+                    if let Some(grad) = &cache.gradients {
+                        rt.FillGeometry(&vec.wx_green, &grad.wx_green, None);
+                        rt.FillGeometry(&vec.wx_white, &grad.wx_white, None);
                     } else {
-                        self.brush.SetColor(&color(0x26DA6F));
-                        self.dc.FillGeometry(&vec.wx_green, &self.brush, None);
-                        self.brush.SetColor(&color(0xEAEAEA));
-                        self.dc.FillGeometry(&vec.wx_white, &self.brush, None);
+                        cache.brush.SetColor(&color(0x26DA6F));
+                        rt.FillGeometry(&vec.wx_green, &cache.brush, None);
+                        cache.brush.SetColor(&color(0xEAEAEA));
+                        rt.FillGeometry(&vec.wx_white, &cache.brush, None);
                     }
-                    self.brush.SetColor(&color(0x919191));
-                    self.dc.FillGeometry(&vec.wx_eyes_gray, &self.brush, None);
-                    self.brush.SetColor(&color(0x168743));
-                    self.dc.FillGeometry(&vec.wx_eyes_green, &self.brush, None);
+                    cache.brush.SetColor(&color(0x919191));
+                    rt.FillGeometry(&vec.wx_eyes_gray, &cache.brush, None);
+                    cache.brush.SetColor(&color(0x168743));
+                    rt.FillGeometry(&vec.wx_eyes_green, &cache.brush, None);
                 }
                 Kind::Qq => {
                     for (rgb, geom) in &vec.qq_layers {
-                        self.brush.SetColor(&color(*rgb));
-                        self.dc.FillGeometry(geom, &self.brush, None);
+                        cache.brush.SetColor(&color(*rgb));
+                        rt.FillGeometry(geom, &cache.brush, None);
                     }
                 }
             }
-            self.dc.SetTransform(&prev);
+            rt.SetTransform(&prev);
             return;
         }
         match kind {
@@ -1691,7 +2097,7 @@ impl Canvas {
     unsafe fn draw_app_emblem(&self, cx: f32, cy: f32, p: Palette) {
         if let Some(bmp) = self.app_icon_bitmap_for(60.0) {
             let half = 30.0;
-            self.dc.DrawBitmap(
+            self.active_target().0.DrawBitmap(
                 &bmp,
                 Some(&D2D_RECT_F {
                     left: cx - half,
@@ -1763,16 +2169,94 @@ impl Canvas {
         l: &Layout,
         side_only: bool,
     ) {
+        if self.dcomp.is_some() {
+            if self.paint_host_dcomp(host, v, l, side_only).is_ok() {
+                return;
+            }
+            if !self.dcomp_retried {
+                self.dcomp_retried = true;
+                self.dcomp = None;
+                self.dcomp = DCompSurface::new(&self.factory, host);
+                if self.dcomp.is_some() && self.paint_host_dcomp(host, v, l, side_only).is_ok() {
+                    return;
+                }
+            }
+            self.dcomp = None;
+        }
+        self.paint_host_dc(host, dc, v, l, side_only);
+    }
+
+    pub unsafe fn paint_host_dc(
+        &mut self,
+        host: HWND,
+        dc: HDC,
+        v: &HostView,
+        l: &Layout,
+        side_only: bool,
+    ) {
+        let prev = self.active_dcomp.replace(false);
         let mut r = rect(host);
         if side_only {
             r.right = r.right.min(l.side_px).max(r.left + 1);
         }
         let dpi = l.dpi as u32;
-        if !self.begin(dc, r, dpi) {
-            return;
+        if self.begin(dc, r, dpi) {
+            let p = palette(v.dark);
+            self.dc.Clear(Some(&color(p.frame)));
+            self.draw_host_body(v, l, p);
+            self.finish(host);
         }
+        self.active_dcomp.set(prev);
+    }
+
+    unsafe fn paint_host_dcomp(
+        &mut self,
+        host: HWND,
+        v: &HostView,
+        l: &Layout,
+        side_only: bool,
+    ) -> Result<()> {
+        let r = rect(host);
+        if r.right <= r.left || r.bottom <= r.top {
+            return Ok(());
+        }
+        let dpi_u = (l.dpi as u32).max(96);
+        let dpi_f = dpi_u as f32;
+        self.current_dpi.set(dpi_u);
         let p = palette(v.dark);
-        self.dc.Clear(Some(&color(p.frame)));
+        let (dxgi_surf, target_bmp) = {
+            let Some(d) = &mut self.dcomp else {
+                return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                    0x80004005u32 as i32,
+                )));
+            };
+            d.ensure_size(r.right, r.bottom)?;
+            if d.filled_frame != Some(p.frame) || (!l.show_vacant && d.dirty_outer) {
+                d.fill_surface_frame(p.frame)?;
+            }
+            if l.show_vacant {
+                d.dirty_outer = true;
+            }
+            let update_w = if side_only {
+                r.right.min(l.side_px).max(1)
+            } else {
+                r.right
+            };
+            let update_h = r.bottom;
+            d.begin_region(update_w, update_h, dpi_f, p.frame)?
+        };
+        let prev = self.active_dcomp.replace(true);
+        self.draw_host_body(v, l, p);
+        self.active_dcomp.set(prev);
+        let Some(d) = &mut self.dcomp else {
+            return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x80004005u32 as i32,
+            )));
+        };
+        d.end_region(dxgi_surf, target_bmp)
+    }
+
+    unsafe fn draw_host_body(&mut self, v: &HostView, l: &Layout, p: Palette) {
 
         // 右侧承载区（空态或独立/失败态）从 (side_dip, 0) 铺满，左侧带 20 DIP 圆角衔接外框
         let side_dip = side_width(v.collapsed) as f32;
@@ -1905,7 +2389,7 @@ impl Canvas {
         }
 
         // 账号滚动区裁剪绘制
-        self.dc.PushAxisAlignedClip(
+        self.active_target().0.PushAxisAlignedClip(
             &D2D_RECT_F {
                 left: l.account_clip[0],
                 top: l.account_clip[1],
@@ -2052,17 +2536,18 @@ impl Canvas {
             if v.collapsed && v.hover == Hit::Add {
                 self.fill([cx - 20.0, cy - 20.0, 40.0, 40.0], 20.0, p.rail_hover);
             }
-            self.brush.SetColor(&color_a(p.rail_icon, 0.5));
+            let (rt, cache) = self.active_target();
+            cache.brush.SetColor(&color_a(p.rail_icon, 0.5));
             let mut center = D2D1_ELLIPSE::default().point;
             center.X = cx;
             center.Y = cy;
-            self.dc.DrawEllipse(
+            rt.DrawEllipse(
                 &D2D1_ELLIPSE {
                     point: center,
                     radiusX: 19.2,
                     radiusY: 19.2,
                 },
-                &self.brush,
+                &cache.brush,
                 1.5,
                 self.dashed.as_ref(),
             );
@@ -2075,7 +2560,7 @@ impl Canvas {
             }
         }
 
-        self.dc.PopAxisAlignedClip();
+        self.active_target().0.PopAxisAlignedClip();
 
         // 底部固定操作区：只看未读、下一个未读、分隔线、设置
         for (hit, btn, active_on, label) in [
@@ -2122,8 +2607,6 @@ impl Canvas {
             }
         }
         self.fill([l.rail[0] + 14.0, l.divider_y, l.rail[2] - 28.0, 1.0], 0.0, p.divider);
-
-        self.finish(host);
     }
 }
 
@@ -2163,7 +2646,7 @@ impl Canvas {
             desktop::BadgeMode::Initial => None,
         };
         if let Some(bmp) = pic_bmp {
-            self.dc.DrawBitmap(
+            self.active_target().0.DrawBitmap(
                 &bmp,
                 Some(&D2D_RECT_F {
                     left: box_[0],
@@ -2309,7 +2792,7 @@ unsafe fn paint_popover(w: HWND, dc: HDC, st: &mut PopoverState) {
     let scale_dip = 96.0 / dpi as f32;
     let (cw, ch) = (r.right as f32 * scale_dip, r.bottom as f32 * scale_dip);
     let p = palette(st.dark);
-    st.canvas.dc.Clear(Some(&color(p.paper)));
+    st.canvas.clear(p.paper);
     if p.high_contrast {
         st.canvas.stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 14.0, 1.5, p.divider);
     } else if !p.dark {
@@ -2647,7 +3130,7 @@ unsafe fn paint_hover_card(w: HWND, dc: HDC, st: &mut HoverCardData) {
         let s = 96.0 / dpi as f32;
         let (cw, ch) = (r.right as f32 * s, r.bottom as f32 * s);
         let p = palette(st.dark);
-        st.canvas.dc.Clear(Some(&color(p.paper)));
+        st.canvas.clear(p.paper);
         if !p.dark || p.high_contrast {
             st.canvas.stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 14.0, 1.0, p.divider);
         }
@@ -2823,7 +3306,7 @@ unsafe fn paint_toast(w: HWND, dc: HDC, st: &mut ToastData) {
         let s = 96.0 / dpi as f32;
         let (cw, ch) = (r.right as f32 * s, r.bottom as f32 * s);
         let p = palette(st.dark);
-        st.canvas.dc.Clear(Some(&color(p.ink)));
+        st.canvas.clear(p.ink);
         st.canvas.text(&st.text, [16.0, 0.0, (cw - 32.0).max(0.0), ch], F_BTN, p.paper);
         st.canvas.finish(w);
     }
@@ -3144,7 +3627,7 @@ unsafe fn paint_tray_popup(w: HWND, dc: HDC, st: &mut TrayPopupData) {
     let s = 96.0 / dpi as f32;
     let (cw, ch) = (r.right as f32 * s, r.bottom as f32 * s);
     let p = palette(st.dark);
-    st.canvas.dc.Clear(Some(&color(p.paper)));
+    st.canvas.clear(p.paper);
     if p.high_contrast {
         st.canvas
             .stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 14.0, 1.5, p.divider);
@@ -3658,7 +4141,7 @@ unsafe fn paint_edit(w: HWND, dc: HDC, st: &mut EditState) {
     let scale_dip = 96.0 / dpi as f32;
     let (cw, ch) = (r.right as f32 * scale_dip, r.bottom as f32 * scale_dip);
     let p = palette(st.dark);
-    st.canvas.dc.Clear(Some(&color(p.paper)));
+    st.canvas.clear(p.paper);
     if !p.dark || p.high_contrast {
         st.canvas.stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 16.0, 1.0, p.divider);
     }
@@ -4211,11 +4694,11 @@ fn embedded_official_icons_decode_cleanly() {
         let center_px = *(ptr.cast::<u32>().add(30 * 80 + 30));
         let [b, g, r, _] = center_px.to_le_bytes();
         drop(arc_av);
-        assert_eq!(canvas.mem_avatars.values().next().unwrap().0.strong_count(), 0);
+        assert_eq!(canvas.dc_cache.mem_avatars.values().next().unwrap().0.strong_count(), 0);
         let next = std::sync::Arc::new(client::extract_avatar(&av, 80, 80, 0, 0, 80, 80, Kind::WeChat).unwrap());
         let fresh = canvas.mem_avatar_bitmap(&next, 40.0).unwrap();
         assert_ne!(fresh, bmp);
-        assert_eq!(canvas.mem_avatars.len(), 1);
+        assert_eq!(canvas.dc_cache.mem_avatars.len(), 1);
         SelectObject(dc, old);
         DeleteObject(dib as _);
         DeleteDC(dc);
@@ -4266,4 +4749,129 @@ fn tray_popup_keepalive_positioning_and_hit_testing() {
         tray_popup_hit(3, TRAY_POPUP_HEADER_H + TRAY_POPUP_PAD_Y + TRAY_POPUP_ROW_H * 3.0 + 2.0),
         None
     );
+}
+
+#[test]
+fn dcomp_font_and_fallback_contracts() {
+    assert!(is_default_desktop_name("Default"));
+    assert!(is_default_desktop_name("default"));
+    assert!(!is_default_desktop_name("FocusWindowTest-sidebar-flash-123"));
+    assert!(!is_default_desktop_name(""));
+    assert!(!dcomp_disabled_by_env(None));
+    assert!(!dcomp_disabled_by_env(Some(std::ffi::OsStr::new("0"))));
+    assert!(dcomp_disabled_by_env(Some(std::ffi::OsStr::new("1"))));
+    assert!(dcomp_disabled_by_env(Some(std::ffi::OsStr::new(" 1 "))));
+    assert!(!dcomp_disabled_by_env(Some(std::ffi::OsStr::new("true"))));
+
+    unsafe {
+        let mut canvas = Canvas::new().expect("Canvas::new failed");
+        assert_eq!(canvas.fonts[F_ACC].GetFontWeight(), DWRITE_FONT_WEIGHT_NORMAL);
+        assert_eq!(canvas.fonts[F_TITLE].GetFontWeight(), DWRITE_FONT_WEIGHT_NORMAL);
+        assert_eq!(canvas.fonts[F_ACC_BOLD].GetFontWeight(), DWRITE_FONT_WEIGHT_BOLD);
+        assert_eq!(
+            canvas.dc.GetTextAntialiasMode(),
+            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+        );
+
+        let desk = current_desktop_name();
+        if desk.as_deref().is_some_and(is_default_desktop_name) {
+            let tmp = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("DCompProbe"),
+                WS_POPUP,
+                0,
+                0,
+                960,
+                600,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!tmp.is_null(), "probe hwnd creation failed");
+            let enabled = canvas.enable_dcomp_for_host(tmp);
+            assert!(enabled && canvas.is_dcomp_active(), "DComp failed on Default desktop");
+            let (surf_w, surf_h, aa_mode) = {
+                let d = canvas.dcomp.as_ref().unwrap();
+                assert_eq!(
+                    d.d2d_dc.GetTextAntialiasMode(),
+                    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+                );
+                (d.surf_w, d.surf_h, d.d2d_dc.GetTextAntialiasMode())
+            };
+            assert_eq!(aa_mode, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            assert!(surf_w >= 960 && surf_h >= 600);
+
+            let mut view = HostView::default();
+            view.visible_items.push(ItemView {
+                id: 1,
+                kind: Kind::WeChat,
+                tint: TONES[0],
+                badge_mode: desktop::BadgeMode::Initial,
+                avatar_path: None,
+                account_avatar: None,
+                pid: 1,
+                name: "微信 1".into(),
+                status: "微信 · 已接入".into(),
+                badge_text: "01".into(),
+                embedded: true,
+                failed: None,
+                unread: true,
+                count: 2,
+            });
+            view.active_id = Some(1);
+            let mem_dc = CreateCompatibleDC(null_mut());
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 960,
+                    biHeight: -600,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut ptr = null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+            assert!(!dib.is_null());
+            let old = SelectObject(mem_dc, dib as _);
+
+            // 空态 -> 嵌入态 side_only -> 深色主题 -> 放大尺寸 -> WM_PRINTCLIENT(DC) 路径
+            let l_vacant = compute_layout(960, 600, 96, false, 0, false, None, 0.0);
+            canvas.paint_host(tmp, mem_dc, &view, &l_vacant, false);
+            assert!(canvas.is_dcomp_active(), "DComp fell back on vacant paint");
+
+            let l_emb = compute_layout(960, 600, 96, false, 1, false, Some((true, 0)), 0.0);
+            canvas.paint_host(tmp, mem_dc, &view, &l_emb, true);
+            assert!(canvas.is_dcomp_active(), "DComp fell back on embedded side paint");
+
+            view.dark = true;
+            canvas.paint_host(tmp, mem_dc, &view, &l_emb, false);
+            assert!(canvas.is_dcomp_active(), "DComp fell back on dark theme paint");
+
+            SetWindowPos(tmp, null_mut(), 0, 0, 1120, 720, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            let l_big = compute_layout(1120, 720, 96, false, 1, false, Some((true, 0)), 0.0);
+            canvas.paint_host(tmp, mem_dc, &view, &l_big, true);
+            assert!(canvas.is_dcomp_active(), "DComp fell back on resized side paint");
+
+            canvas.paint_host_dc(tmp, mem_dc, &view, &l_emb, false);
+            GdiFlush();
+            let corner_px = *(ptr.cast::<u32>().add(10 * 960 + 10));
+            assert_ne!(corner_px & 0x00ff_ffff, 0, "WM_PRINTCLIENT DC path painted black");
+            assert!(canvas.is_dcomp_active(), "paint_host_dc must not disable DComp");
+
+            SelectObject(mem_dc, old);
+            DeleteObject(dib as _);
+            DeleteDC(mem_dc);
+            DestroyWindow(tmp);
+            println!(
+                "PASS: Default desktop DComp PureSurface active (surf={}x{}, grayscale, F_ACC=400, F_TITLE=400)",
+                surf_w, surf_h
+            );
+        } else {
+            println!("SKIP: non-Default desktop ({desk:?}), fallback verified");
+        }
+    }
 }
