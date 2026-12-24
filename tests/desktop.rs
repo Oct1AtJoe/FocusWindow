@@ -6530,9 +6530,13 @@ fn wechat_dual_parked_pop_out_preserves_and_reveals_state() {
                 "{tag}: rect mismatch"
             );
         };
-        let reattach_and_park = |w: HWND, idx: usize, other: HWND, other_idx: usize| {
+        let select_and_dock = |idx: usize| {
             send(host, WM_APP + 4, idx, 0);
+            wait_for("account selected before dock", || active_idx(host) == idx as isize);
             send(host, WM_COMMAND, 107, 0);
+        };
+        let reattach_and_park = |w: HWND, idx: usize, other: HWND, other_idx: usize| {
+            select_and_dock(idx);
             wait_for("wx2 reattached", || GetAncestor(w, GA_ROOT) == host);
             send(host, WM_APP + 4, other_idx, 0);
             wait_for("wx2 parked on off-screen surface", || {
@@ -6630,8 +6634,7 @@ fn wechat_dual_parked_pop_out_preserves_and_reveals_state() {
 
         ShowWindow(wx2, SW_SHOWMINIMIZED);
         wait_for("wx2 SW_SHOWMINIMIZED again", || IsIconic(wx2) != 0);
-        send(host, WM_APP + 4, wx2_idx, 0);
-        send(host, WM_COMMAND, 107, 0);
+        select_and_dock(wx2_idx);
         wait_for("min wx2 reattached selected", || in_host(host, wx2));
         let wx2_pane = GetParent(wx2);
         send(host, WM_COMMAND, 108, 0);
@@ -6659,8 +6662,7 @@ fn wechat_dual_parked_pop_out_preserves_and_reveals_state() {
 
         ShowWindow(wx2, SW_SHOWMINNOACTIVE);
         wait_for("wx2 SW_SHOWMINNOACTIVE again", || IsIconic(wx2) != 0);
-        send(host, WM_APP + 4, wx2_idx, 0);
-        send(host, WM_COMMAND, 107, 0);
+        select_and_dock(wx2_idx);
         wait_for("minna wx2 reattached selected", || in_host(host, wx2));
         let wx2_pane = GetParent(wx2);
         send(host, WM_COMMAND, 108, 0);
@@ -6713,8 +6715,7 @@ fn wechat_dual_parked_pop_out_preserves_and_reveals_state() {
         wait_for("wx2 minimized from maximized again", || {
             IsIconic(wx2) != 0 && (placement_of(wx2).flags & WPF_RESTORETOMAXIMIZED) != 0
         });
-        send(host, WM_APP + 4, wx2_idx, 0);
-        send(host, WM_COMMAND, 107, 0);
+        select_and_dock(wx2_idx);
         wait_for("max-min wx2 reattached selected", || in_host(host, wx2));
         let wx2_pane = GetParent(wx2);
         send(host, WM_COMMAND, 108, 0);
@@ -6729,8 +6730,7 @@ fn wechat_dual_parked_pop_out_preserves_and_reveals_state() {
         ShowWindow(wx2, SW_RESTORE);
         send(wx2, MOCK_MINIMIZE, 0, 0);
         wait_for("wx2 minimized before exit", || IsIconic(wx2) != 0);
-        send(host, WM_APP + 4, wx2_idx, 0);
-        send(host, WM_COMMAND, 107, 0);
+        select_and_dock(wx2_idx);
         wait_for("wx2 reattached before exit", || GetAncestor(wx2, GA_ROOT) == host);
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
