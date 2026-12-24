@@ -615,8 +615,27 @@ unsafe fn client_screen_rect(w: HWND) -> Option<RECT> {
     })
 }
 
+fn restore_placement(
+    mut placement: WINDOWPLACEMENT,
+    reveal_if_minimized: bool,
+) -> WINDOWPLACEMENT {
+    if reveal_if_minimized
+        && matches!(
+            placement.showCmd as i32,
+            SW_SHOWMINIMIZED | SW_MINIMIZE | SW_SHOWMINNOACTIVE | SW_FORCEMINIMIZE | SW_HIDE
+        )
+    {
+        placement.showCmd = if placement.flags & WPF_RESTORETOMAXIMIZED != 0 {
+            SW_SHOWMAXIMIZED as u32
+        } else {
+            SW_SHOWNORMAL as u32
+        };
+    }
+    placement
+}
+
 impl Embedded {
-    unsafe fn restore(&self, w: HWND) {
+    unsafe fn restore(&self, w: HWND, reveal_if_minimized: bool) {
         if IsWindow(w) == 0 {
             return;
         }
@@ -641,10 +660,15 @@ impl Embedded {
             0,
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        if SetWindowPlacement(w, &self.placement) == 0 && self.was_visible {
+        let placement = restore_placement(self.placement, reveal_if_minimized);
+        let want_visible = self.was_visible || reveal_if_minimized;
+        if SetWindowPlacement(w, &placement) == 0 && want_visible {
             ShowWindow(w, SW_SHOW);
-        } else if self.was_visible && IsWindowVisible(w) == 0 && IsIconic(w) == 0 {
+        } else if want_visible && IsWindowVisible(w) == 0 && IsIconic(w) == 0 {
             ShowWindow(w, SW_SHOWNA);
+        }
+        if reveal_if_minimized && IsIconic(w) != 0 {
+            ShowWindow(w, SW_RESTORE);
         }
     }
 }
@@ -963,7 +987,7 @@ impl Client {
                 }
             }
         }
-        saved.restore(w);
+        saved.restore(w, false);
         DestroyWindow(pane);
         let msg = "接入失败。请确认两个程序以相同权限运行，且窗口已从其他管理器弹出。";
         self.failed = Some(msg);
@@ -982,7 +1006,11 @@ impl Client {
             taskbar.set_tab(self.hwnd, false);
         }
     }
-    pub unsafe fn detach(&mut self, taskbar: &mut notify::TaskbarBadge) -> bool {
+    pub unsafe fn detach(
+        &mut self,
+        taskbar: &mut notify::TaskbarBadge,
+        reveal_if_minimized: bool,
+    ) -> bool {
         let Some(e) = &self.embedded else { return true };
         let pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
         if !pause.is_drained() {
@@ -1001,7 +1029,7 @@ impl Client {
                 }
                 return false;
             }
-            e.restore(self.hwnd);
+            e.restore(self.hwnd, reveal_if_minimized);
             if IsWindowVisible(self.hwnd) != 0
                 && IsIconic(self.hwnd) == 0
                 && IsHungAppWindow(self.hwnd) == 0
@@ -1016,10 +1044,15 @@ impl Client {
                 }
                 let mut cr = RECT::default();
                 if GetClientRect(self.hwnd, &mut cr) != 0 && cr.right > 0 && cr.bottom > 0 {
+                    let size_type = if IsZoomed(self.hwnd) != 0 {
+                        SIZE_MAXIMIZED
+                    } else {
+                        SIZE_RESTORED
+                    };
                     PostMessageW(
                         self.hwnd,
                         WM_SIZE,
-                        SIZE_RESTORED as usize,
+                        size_type as usize,
                         pack_size(cr.right, cr.bottom),
                     );
                 }
@@ -3558,4 +3591,43 @@ fn avatar_is_achromatic_distinguishes_grayscale_and_color() {
     // 真实彩色头像（BGR 红色/蓝色等，通道差 > 14）判为非灰阶
     let color_avatar = make_bgra([24, 24, 237], [255, 255, 255]);
     assert!(!color_avatar.is_achromatic());
+}
+
+#[test]
+fn restore_placement_reveals_minimized_only_when_requested() {
+    let make = |cmd: SHOW_WINDOW_CMD, flags: u32| WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        flags,
+        showCmd: cmd as u32,
+        ..Default::default()
+    };
+    for cmd in [
+        SW_SHOWMINIMIZED,
+        SW_MINIMIZE,
+        SW_SHOWMINNOACTIVE,
+        SW_FORCEMINIMIZE,
+        SW_HIDE,
+    ] {
+        // 退出释放（reveal = false）保留原始最小化/隐藏态
+        assert_eq!(restore_placement(make(cmd, 0), false).showCmd, cmd as u32);
+        // 主动弹出（reveal = true）普通最小化还原为 SW_SHOWNORMAL
+        assert_eq!(
+            restore_placement(make(cmd, 0), true).showCmd,
+            SW_SHOWNORMAL as u32
+        );
+        // 带 WPF_RESTORETOMAXIMIZED 还原为 SW_SHOWMAXIMIZED
+        assert_eq!(
+            restore_placement(make(cmd, WPF_RESTORETOMAXIMIZED), true).showCmd,
+            SW_SHOWMAXIMIZED as u32
+        );
+    }
+    // 正常态与最大化态保持不变
+    assert_eq!(
+        restore_placement(make(SW_SHOWNORMAL, 0), true).showCmd,
+        SW_SHOWNORMAL as u32
+    );
+    assert_eq!(
+        restore_placement(make(SW_SHOWMAXIMIZED, 0), true).showCmd,
+        SW_SHOWMAXIMIZED as u32
+    );
 }

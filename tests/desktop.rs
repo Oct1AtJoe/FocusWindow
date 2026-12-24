@@ -2089,7 +2089,7 @@ fn mixed_desktop() {
         wait_for("only QQ count", || pulse() >> 8 == 5);
         select(2);
         action(108);
-        assert!(GetParent(second).is_null());
+        assert!(GetParent(second).is_null() && IsWindowVisible(second) != 0 && IsIconic(second) == 0);
         assert_eq!(pulse(), 0);
         send(second, WM_SETTEXT, 0, w!("QQ") as _);
         action(107);
@@ -2130,7 +2130,11 @@ fn mixed_desktop() {
         for w in [a, b, wechat] {
             assert!(GetParent(w).is_null());
         }
-        assert_ne!(IsIconic(b), 0);
+        if second == b {
+            assert_eq!(IsIconic(b), 0);
+        } else {
+            assert_ne!(IsIconic(b), 0);
+        }
         assert_eq!(GetWindowLongW(a, GWL_STYLE), style);
         assert_eq!(GetWindowLongW(a, GWL_EXSTYLE), exstyle);
         let after = rect(a);
@@ -5595,5 +5599,218 @@ fn wechat_fast_badge_clear_and_quiet_window() {
             clear_ms.as_millis(),
             focus_clear_ms.as_millis()
         );
+    });
+}
+
+#[test]
+fn qq_pop_out_reveals_minimized_and_preserves_normal_state() {
+    test_desktop("qq-popout", |exe, mock, label| unsafe {
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wechat = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        let qq_proc = spawn(&qq, "--exact mock_qq", label);
+        let qq_window = |name| {
+            let mut w = null_mut();
+            wait_for("QQ mock ready", || {
+                w = FindWindowW(w!("Chrome_WidgetWin_1"), name);
+                let mut pid = 0;
+                GetWindowThreadProcessId(w, &mut pid);
+                pid == qq_proc.0.dwProcessId
+                    && !FindWindowExW(w, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null())
+                        .is_null()
+            });
+            w
+        };
+        let normal_qq = qq_window(w!("QQ (0)"));
+        let min_qq = qq_window(w!("[0] QQ"));
+        wait_for("min_qq starts minimized", || IsIconic(min_qq) != 0);
+
+        let orig_normal_rect = rect(normal_qq);
+        let orig_normal_style = GetWindowLongW(normal_qq, GWL_STYLE);
+        let orig_normal_exstyle = GetWindowLongW(normal_qq, GWL_EXSTYLE);
+        let mut wp_min = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        assert_ne!(GetWindowPlacement(min_qq, &mut wp_min), 0);
+        let orig_min_w = wp_min.rcNormalPosition.right - wp_min.rcNormalPosition.left;
+        let orig_min_h = wp_min.rcNormalPosition.bottom - wp_min.rcNormalPosition.top;
+        let orig_min_exstyle = GetWindowLongW(min_qq, GWL_EXSTYLE);
+
+        write_auto_attach_disabled(exe);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("WeChat + 2 QQ discovered", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 3
+        });
+
+        // 全部接入（含正常可见 normal_qq 与最小化态 min_qq）
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("all three attached", || {
+            [wechat, normal_qq, min_qq]
+                .iter()
+                .all(|&w| GetAncestor(w, GA_ROOT) == host)
+        });
+        let find_idx = |target: HWND| -> usize {
+            for i in 0..3 {
+                send(host, WM_APP + 4, i, 0);
+                if in_host(host, target) {
+                    return i;
+                }
+            }
+            panic!("target account index not found");
+        };
+        let min_idx = find_idx(min_qq);
+        let normal_idx = find_idx(normal_qq);
+        let wx_idx = find_idx(wechat);
+        assert_eq!(
+            GetWindowLongW(min_qq, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW,
+            WS_EX_TOOLWINDOW
+        );
+
+        // 1) 最小化接入的 QQ 通过命令 ui::POP (108) 主动弹出：必须恢复非最小化可见、尺寸正常且无 WS_EX_TOOLWINDOW 残留
+        send(host, WM_APP + 4, min_idx, 0);
+        wait_for("min_qq active before ui::POP", || in_host(host, min_qq));
+        send(min_qq, MOCK_MOVE_INFO, 3, 0);
+        send(min_qq, MOCK_SIZE_INFO, 3, 0);
+        send(host, WM_COMMAND, 108, 0);
+        wait_for("min_qq detached via ui::POP", || GetParent(min_qq).is_null());
+        assert_ne!(IsWindowVisible(min_qq), 0, "min_qq must be visible after ui::POP");
+        assert_eq!(IsIconic(min_qq), 0, "min_qq must not auto-minimize after ui::POP");
+        assert_eq!(
+            GetWindowLongW(min_qq, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW,
+            0,
+            "WS_EX_TOOLWINDOW must be cleared after ui::POP"
+        );
+        assert_eq!(GetWindowLongW(min_qq, GWL_EXSTYLE), orig_min_exstyle);
+        let r = rect(min_qq);
+        assert_eq!((r.right - r.left, r.bottom - r.top), (orig_min_w, orig_min_h));
+        wait_for("min_qq received WM_MOVE and WM_SIZE after reveal", || {
+            send(min_qq, MOCK_MOVE_INFO, 1, 0) > 0 && send(min_qq, MOCK_SIZE_INFO, 1, 0) > 0
+        });
+
+        // 2) 再次最小化并接入，通过「窗口管理」弹窗点击「弹出」按钮：弹出后非最小化可见，关弹窗后仍保持非最小化可见
+        send(min_qq, MOCK_MINIMIZE, 0, 0);
+        wait_for("min_qq minimized again", || IsIconic(min_qq) != 0);
+        send(host, WM_APP + 4, min_idx, 0);
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("min_qq reattached", || GetAncestor(min_qq, GA_ROOT) == host);
+
+        PostMessageW(host, WM_COMMAND, 114, 0);
+        let mut manage_dlg = null_mut();
+        wait_for("manage dialog open", || {
+            manage_dlg = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+            !manage_dlg.is_null() && IsWindowVisible(manage_dlg) != 0
+        });
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let pop_y = 117 + (min_idx as i32) * 60;
+        let pop_lp = (((px(pop_y) as u16) as isize) << 16) | ((px(344) as u16) as isize);
+        send(manage_dlg, WM_LBUTTONUP, 0, pop_lp);
+        wait_for("min_qq popped from manage dialog", || GetParent(min_qq).is_null());
+        assert_ne!(IsWindowVisible(min_qq), 0, "min_qq must be visible after manage detach");
+        assert_eq!(IsIconic(min_qq), 0, "min_qq must not auto-minimize after manage detach");
+        assert_eq!(GetWindowLongW(min_qq, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW, 0);
+        let r = rect(min_qq);
+        assert_eq!((r.right - r.left, r.bottom - r.top), (orig_min_w, orig_min_h));
+        send(manage_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("manage dialog closed", || IsWindow(manage_dlg) == 0);
+        assert_ne!(IsWindowVisible(min_qq), 0);
+        assert_eq!(IsIconic(min_qq), 0);
+
+        // 3) 再次最小化并接入，通过侧栏右键账号菜单点击「弹出窗口」：弹出后非最小化可见
+        send(min_qq, MOCK_MINIMIZE, 0, 0);
+        wait_for("min_qq minimized before menu test", || IsIconic(min_qq) != 0);
+        send(host, WM_APP + 4, min_idx, 0);
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("min_qq reattached before menu test", || {
+            GetAncestor(min_qq, GA_ROOT) == host
+        });
+        let click_account_menu_detach = |idx: usize| {
+            let acc_pt = hit_pt(host, 1, idx as isize);
+            assert!(acc_pt >= 0);
+            PostMessageW(host, WM_RBUTTONUP, 0, acc_pt);
+            let mut menu = null_mut();
+            wait_for("account menu open", || {
+                menu = FindWindowW(w!("FocusWindow.Popover"), w!("账号菜单"));
+                !menu.is_null() && IsWindowVisible(menu) != 0
+            });
+            let mr = rect(menu);
+            let cx = (mr.right - mr.left) / 2;
+            let cy = (mr.bottom - mr.top) - px(20);
+            let lp = (((cy as u16) as isize) << 16) | ((cx as u16) as isize);
+            send(menu, WM_LBUTTONUP, 0, lp);
+            wait_for("account menu closed", || IsWindow(menu) == 0);
+        };
+        click_account_menu_detach(min_idx);
+        wait_for("min_qq popped via account menu", || GetParent(min_qq).is_null());
+        assert_ne!(IsWindowVisible(min_qq), 0, "min_qq must be visible after menu detach");
+        assert_eq!(IsIconic(min_qq), 0, "min_qq must not auto-minimize after menu detach");
+        assert_eq!(GetWindowLongW(min_qq, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW, 0);
+
+        // 4) 正常可见启动的 QQ（且处于 D3D parked 离屏停靠态）经右键菜单主动弹出：非最小化、可见、样式与坐标精确还原
+        assert_eq!(send(normal_qq, MOCK_SUB_RENDER, 4, 0), 0);
+        send(host, WM_APP + 4, wx_idx, 0);
+        wait_for("normal_qq parked on off-screen surface", || {
+            let root = GetAncestor(normal_qq, GA_ROOT);
+            !root.is_null() && root != host && in_host(host, wechat)
+        });
+        click_account_menu_detach(normal_idx);
+        wait_for("parked normal_qq popped via menu", || GetParent(normal_qq).is_null());
+        assert_ne!(IsWindowVisible(normal_qq), 0);
+        assert_eq!(IsIconic(normal_qq), 0);
+        assert_eq!(GetWindowLongW(normal_qq, GWL_STYLE), orig_normal_style);
+        assert_eq!(GetWindowLongW(normal_qq, GWL_EXSTYLE), orig_normal_exstyle);
+        assert_eq!(GetWindowLongW(normal_qq, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW, 0);
+        let nr = rect(normal_qq);
+        assert_eq!(
+            (nr.left, nr.top, nr.right, nr.bottom),
+            (
+                orig_normal_rect.left,
+                orig_normal_rect.top,
+                orig_normal_rect.right,
+                orig_normal_rect.bottom
+            )
+        );
+
+        // 5) 先最大化再最小化的 QQ（WPF_RESTORETOMAXIMIZED）接入后主动弹出：恢复为最大化非最小化可见
+        send(min_qq, MOCK_MAXIMIZE, 0, 0);
+        wait_for("min_qq maximized", || IsZoomed(min_qq) != 0);
+        send(min_qq, MOCK_MINIMIZE, 0, 0);
+        wait_for("min_qq minimized from maximized", || IsIconic(min_qq) != 0);
+        send(host, WM_APP + 4, min_idx, 0);
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("maximized-minimized QQ reattached", || {
+            GetAncestor(min_qq, GA_ROOT) == host
+        });
+        send(host, WM_COMMAND, 108, 0);
+        wait_for("maximized-minimized QQ popped", || GetParent(min_qq).is_null());
+        assert_ne!(IsWindowVisible(min_qq), 0);
+        assert_eq!(IsIconic(min_qq), 0);
+        assert_ne!(IsZoomed(min_qq), 0, "WPF_RESTORETOMAXIMIZED QQ should restore maximized");
+
+        // 6) 再次还原并最小化接入，验证应用退出 (WM_COMMAND 202 / release) 仍保留最小化还原语义
+        ShowWindow(min_qq, SW_RESTORE);
+        send(min_qq, MOCK_MINIMIZE, 0, 0);
+        wait_for("min_qq minimized before exit", || IsIconic(min_qq) != 0);
+        send(host, WM_APP + 4, min_idx, 0);
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("min_qq reattached before exit", || {
+            GetAncestor(min_qq, GA_ROOT) == host
+        });
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        assert!(GetParent(min_qq).is_null() && IsIconic(min_qq) != 0);
+        assert!(GetParent(wechat).is_null());
+
+        PostMessageW(normal_qq, WM_CLOSE, 0, 0);
+        PostMessageW(min_qq, WM_CLOSE, 0, 0);
+        PostMessageW(wechat, WM_CLOSE, 0, 0);
+        drop(qq_proc);
+        drop(wx_proc);
+        let _ = fs::remove_file(qq);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: QQ pop-out reveals minimized/maximized-minimized windows, preserves normal/parked state, and exit keeps minimized restore");
     });
 }

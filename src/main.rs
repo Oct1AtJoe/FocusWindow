@@ -1684,7 +1684,7 @@ impl App {
         let before = self.current().map(|c| c.hwnd);
         let n = self.clients.len();
         self.clients.retain_mut(|c| {
-            let keep = c.valid() || !c.detach(&mut self.taskbar_badge);
+            let keep = c.valid() || !c.detach(&mut self.taskbar_badge, false);
             if !keep {
                 self.tray_flash.forget(c.number);
                 self.native_click.forget(c.number);
@@ -1970,7 +1970,7 @@ impl App {
             return false;
         };
         client::cancel_focus_unread();
-        if !self.clients[idx].detach(&mut self.taskbar_badge) {
+        if !self.clients[idx].detach(&mut self.taskbar_badge, true) {
             self.show_toast("窗口未能弹出，请稍后重试");
             return false;
         }
@@ -2687,7 +2687,7 @@ impl App {
         client::cancel_focus_unread();
         let mut ok = true;
         for c in &mut self.clients {
-            ok &= c.detach(&mut self.taskbar_badge);
+            ok &= c.detach(&mut self.taskbar_badge, false);
         }
         if !ok {
             self.refresh_list();
