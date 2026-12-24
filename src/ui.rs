@@ -3145,14 +3145,7 @@ unsafe fn paint_tray_popup(w: HWND, dc: HDC, st: &mut TrayPopupData) {
 
     let head_title = format!("未读消息 · {}", st.items.len());
     st.canvas
-        .text(&head_title, [14.0, 4.0, (cw - 92.0).max(0.0), TRAY_POPUP_HEADER_H - 6.0], F_SUB, p.minor);
-    let hint_w = st.canvas.measure_text("点击直达", F_SUB);
-    st.canvas.text(
-        "点击直达",
-        [(cw - 14.0 - hint_w).max(14.0), 4.0, hint_w + 2.0, TRAY_POPUP_HEADER_H - 6.0],
-        F_SUB,
-        p.minor,
-    );
+        .text(&head_title, [14.0, 4.0, (cw - 28.0).max(0.0), TRAY_POPUP_HEADER_H - 6.0], F_SUB, p.minor);
     st.canvas
         .fill([12.0, TRAY_POPUP_HEADER_H - 1.0, (cw - 24.0).max(0.0), 1.0], 0.0, p.divider);
 
