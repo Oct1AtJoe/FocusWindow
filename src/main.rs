@@ -310,6 +310,7 @@ struct App {
     deferred_work: Option<DeferredWork>,
     resizing: bool,
     pending_reattach: Vec<updater::ReattachTarget>,
+    pending_close_toast: Option<String>,
     update_tx: std::sync::mpsc::Sender<updater::WorkerEvent>,
     update_rx: std::sync::mpsc::Receiver<updater::WorkerEvent>,
     update_state: UpdateState,
@@ -411,6 +412,7 @@ impl App {
             deferred_work: None,
             resizing: false,
             pending_reattach: startup_args.reattach,
+            pending_close_toast: None,
             update_tx,
             update_rx,
             update_state: UpdateState::Idle,
@@ -844,7 +846,10 @@ impl App {
     }
 
     unsafe fn show_toast(&mut self, msg: impl Into<String>) {
-        if IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0 {
+        if IsWindowVisible(self.host) == 0
+            || IsIconic(self.host) != 0
+            || self.has_blocked_hidden_client()
+        {
             self.clear_toast();
             return;
         }
@@ -1142,7 +1147,10 @@ impl App {
         {
             return false;
         }
-        let Some(c) = self.current().filter(|c| c.embedded.is_some() && !c.parked()) else {
+        let Some(c) = self
+            .current()
+            .filter(|c| c.embedded.is_some() && !c.parked() && !c.hidden_by_close())
+        else {
             return false;
         };
         let focused = c.focus_embedded();
@@ -1181,7 +1189,12 @@ impl App {
             .clients
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.pending.is_some() && c.embedded.is_some() && c.valid())
+            .filter(|(_, c)| {
+                c.pending.is_some()
+                    && c.embedded.is_some()
+                    && c.valid()
+                    && !c.hidden_by_close()
+            })
             .map(|(i, c)| (i, c.effective_unread_count().max(1)))
             .collect();
         pick_unread_target(&candidates)
@@ -1192,7 +1205,9 @@ impl App {
             .clients
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.unread() && c.embedded.is_some() && c.valid())
+            .filter(|(_, c)| {
+                c.unread() && c.embedded.is_some() && c.valid() && !c.hidden_by_close()
+            })
             .map(|(i, c)| (i, c.effective_unread_count().max(1)))
             .collect();
         pick_unread_target(&candidates)
@@ -1421,8 +1436,8 @@ impl App {
         }
         if self.deferred_work.is_none() {
             for i in 0..self.clients.len() {
-                if self.clients[i].embedded.is_some() {
-                    self.sync_client_control(i);
+                if self.clients[i].embedded.is_some() && self.sync_client_control(i) {
+                    return;
                 }
             }
             if IsIconic(self.host) != 0 {
@@ -1445,23 +1460,91 @@ impl App {
         }
     }
 
-    unsafe fn sync_client_control(&mut self, i: usize) {
-        if self.client_drag.is_some() {
+    // 有已嵌入子窗正卡在 PrintWindow（pause 未排空）时，避免同步 ShowWindow/激活拖死宿主。
+    unsafe fn has_blocked_hidden_client(&self) -> bool {
+        self.clients.iter().any(|c| {
+            c.embedded.is_some()
+                && c.valid()
+                && !badge::pause_guard_for(c.hwnd as usize, Duration::ZERO).is_drained()
+        })
+    }
+
+    unsafe fn flush_pending_close_toast(&mut self) {
+        if IsWindowVisible(self.host) != 0
+            && IsIconic(self.host) == 0
+            && !self.has_blocked_hidden_client()
+        {
+            if let Some(msg) = self.pending_close_toast.take() {
+                self.show_toast(msg);
+            }
+        }
+    }
+
+    unsafe fn try_detach_closed_client(&mut self, i: usize) -> bool {
+        let Some(c) = self.clients.get(i) else {
+            return true;
+        };
+        let name = c.name();
+        let closed_id = c.id;
+        let closed_num = c.number;
+        if self.clients[i].detach_keep_hidden(&mut self.taskbar_badge) {
+            self.clients.remove(i);
+            self.tray_flash.forget(closed_num);
+            self.native_click.forget(closed_num);
+            if self.active_id == Some(closed_id) {
+                self.active_id = None;
+            }
+            if self.focused_id == Some(closed_id) {
+                self.focused_id = None;
+            }
+            self.refresh_list();
+            self.pending_close_toast = Some(format!("已将 {name} 收至原生托盘，请从系统托盘恢复"));
+            true
+        } else {
+            self.pending_close_toast = Some(format!("正在将 {name} 收至原生托盘，请稍后重试"));
+            false
+        }
+    }
+
+    unsafe fn avoid_hidden_by_close(&mut self, idx: usize) {
+        let Some(target_id) = self.clients.get(idx).map(|c| c.id) else {
             return;
+        };
+        if !self.clients[idx].hidden_by_close() {
+            return;
+        }
+        if !self.try_detach_closed_client(idx) {
+            if self.active_id == Some(target_id) {
+                self.active_id = self
+                    .clients
+                    .iter()
+                    .find(|c| !c.hidden_by_close())
+                    .map(|c| c.id);
+            }
+            if self.focused_id == Some(target_id) {
+                self.focused_id = self.active_id;
+            }
+        }
+        self.sync_render();
+    }
+
+    unsafe fn sync_client_control(&mut self, i: usize) -> bool {
+        if self.client_drag.is_some() {
+            return false;
         }
         if self.clients.get(i).is_some_and(|c| {
             c.embedded
                 .as_ref()
                 .is_some_and(|e| GetTickCount64().saturating_sub(e.attached_at) < 300)
         }) {
-            return;
+            return false;
         }
         let Some(action) = self
             .clients
             .get(i)
             .and_then(|c| c.inspect_control(self.resizing))
         else {
-            return;
+            return false;
         };
         let host_active = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
         let is_current = self.active_index() == Some(i);
@@ -1474,7 +1557,7 @@ impl App {
                     c.fit_child();
                 }
             }
-            return;
+            return false;
         }
         if !host_active || !is_current || guarded || self.modal_open {
             if let Some(c) = self.clients.get(i) {
@@ -1482,7 +1565,7 @@ impl App {
                     ShowWindowAsync(c.hwnd, SW_RESTORE);
                 }
             }
-            return;
+            return false;
         }
         match action {
             client::ControlAction::Minimize => {
@@ -1508,23 +1591,41 @@ impl App {
                 );
             }
             client::ControlAction::Close => {
-                if let Some(c) = self.clients.get_mut(i) {
-                    if IsWindow(c.hwnd) != 0 && !c.hidden_by_close() {
-                        c.set_hidden_by_close(true);
-                        KillTimer(self.host, FIT_TIMER);
-                        KillTimer(self.host, FAST_BADGE_TIMER);
+                let is_wechat = self.clients.get(i).is_some_and(|c| c.kind == Kind::WeChat);
+                if is_wechat {
+                    // 微信自带 × 由覆盖窗拦截；若仍检测到微信自身隐藏，统一把宿主收至 Focus 托盘，保持嵌入不脱离。
+                    if self.clients.get(i).is_some_and(|c| IsWindow(c.hwnd) != 0) {
                         self.control_guard = Some(Instant::now());
                         PostMessageW(self.host, WM_CLOSE, 0, 0);
+                        return true;
                     }
+                } else if self
+                    .clients
+                    .get(i)
+                    .is_some_and(|c| IsWindow(c.hwnd) != 0 && !c.hidden_by_close())
+                {
+                    self.clients[i].set_hidden_by_close(true);
+                    KillTimer(self.host, FIT_TIMER);
+                    KillTimer(self.host, FAST_BADGE_TIMER);
+                    let _ = self.try_detach_closed_client(i);
+                    self.control_guard = Some(Instant::now());
+                    PostMessageW(self.host, WM_CLOSE, 0, 0);
+                    return true;
                 }
             }
             client::ControlAction::Refit => {}
         }
+        false
     }
 
     unsafe fn deactivate_client_to_host(&self, old: &Client) {
         let cur = GetFocus();
-        if !cur.is_null() && (cur == old.hwnd || IsChild(old.hwnd, cur) != 0) {
+        if !cur.is_null()
+            && (cur == old.hwnd || IsChild(old.hwnd, cur) != 0)
+            && !old.hidden_by_close()
+            && IsHungAppWindow(old.hwnd) == 0
+            && badge::pause_guard_for(old.hwnd as usize, Duration::ZERO).is_drained()
+        {
             SetFocus(self.host);
         }
         old.deactivate();
@@ -1532,6 +1633,12 @@ impl App {
 
     unsafe fn select(&mut self, i: usize, activate: bool) {
         if i >= self.clients.len() {
+            return;
+        }
+        if self.clients[i].hidden_by_close() {
+            self.avoid_hidden_by_close(i);
+            self.layout();
+            self.flush_pending_close_toast();
             return;
         }
         let target_id = self.clients[i].id;
@@ -1565,10 +1672,6 @@ impl App {
                 .embedded
                 .as_ref()
                 .is_none_or(|e| IsWindowVisible(e.pane) != 0 && !self.clients[i].parked());
-        let was_hidden = activate && self.clients[i].hidden_by_close();
-        if was_hidden {
-            self.clients[i].set_hidden_by_close(false);
-        }
         if switching {
             let new_hwnd = self.clients[i].hwnd as usize;
             let old_hwnd = prev_idx.map(|p| self.clients[p].hwnd as usize);
@@ -1579,9 +1682,6 @@ impl App {
             let pair_drained = pause_new.is_drained()
                 && pause_old.as_ref().is_none_or(|p| p.is_drained());
             if !pair_drained {
-                if was_hidden {
-                    self.clients[i].set_hidden_by_close(true);
-                }
                 self.deferred_work = Some(DeferredWork::Switch { activate });
                 self.sync_render();
                 let area = ui::embed_area(self.host, self.settings.collapsed);
@@ -1626,9 +1726,6 @@ impl App {
                 pair_deferred = true;
             }
             if pair_deferred {
-                if was_hidden {
-                    self.clients[i].set_hidden_by_close(true);
-                }
                 self.deferred_work = Some(DeferredWork::Switch { activate });
                 self.sync_render();
                 InvalidateRect(
@@ -1662,9 +1759,6 @@ impl App {
                 badge::PAUSE_WAIT_TIMEOUT,
             );
             if !pause.is_drained() {
-                if was_hidden {
-                    self.clients[i].set_hidden_by_close(true);
-                }
                 self.deferred_work = Some(DeferredWork::Switch { activate });
                 self.sync_render();
                 if IsIconic(self.host) == 0 {
@@ -1773,7 +1867,12 @@ impl App {
         let before = self.current().map(|c| c.hwnd);
         let n = self.clients.len();
         self.clients.retain_mut(|c| {
-            let keep = c.valid() || !c.detach(&mut self.taskbar_badge, false);
+            let keep = c.valid()
+                || if c.hidden_by_close() {
+                    !c.detach_keep_hidden(&mut self.taskbar_badge)
+                } else {
+                    !c.detach(&mut self.taskbar_badge, false)
+                };
             if !keep {
                 self.tray_flash.forget(c.number);
                 self.native_click.forget(c.number);
@@ -2059,6 +2158,12 @@ impl App {
             return false;
         };
         client::cancel_focus_unread();
+        if self.clients[idx].hidden_by_close() {
+            let ok = self.try_detach_closed_client(idx);
+            self.layout();
+            self.flush_pending_close_toast();
+            return ok;
+        }
         if !self.clients[idx].detach(&mut self.taskbar_badge, true) {
             self.show_toast("窗口未能弹出，请稍后重试");
             return false;
@@ -2129,22 +2234,32 @@ impl App {
             }
         }
         for i in 0..self.clients.len() {
-            self.sync_client_control(i);
+            if self.sync_client_control(i) {
+                return;
+            }
         }
         let mut changed = false;
         let mut refit_recovered = false;
+        let mut clear_close_toast = false;
+        let mut detached_closed = Vec::new();
         let active_idx = self.active_index();
         for (i, c) in self.clients.iter_mut().enumerate() {
             if c.embedded.is_none() || !c.valid() {
                 continue;
             }
-            if c.hidden_by_close()
-                && GetWindowLongW(c.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0
-            {
-                c.set_hidden_by_close(false);
-                if host_live && active_idx == Some(i) {
-                    c.fit_child();
-                    refit_recovered = true;
+            if c.hidden_by_close() {
+                if GetWindowLongW(c.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
+                    c.set_hidden_by_close(false);
+                    clear_close_toast = true;
+                    if host_live && active_idx == Some(i) {
+                        c.fit_child();
+                        refit_recovered = true;
+                    }
+                } else {
+                    if badge::pause_guard_for(c.hwnd as usize, Duration::ZERO).is_drained() {
+                        detached_closed.push(i);
+                    }
+                    continue;
                 }
             }
             c.sync_pending_screen_pos();
@@ -2153,9 +2268,6 @@ impl App {
                 if c.set_count(n) {
                     changed = true;
                 }
-            }
-            if c.hidden_by_close() {
-                continue;
             }
             let now = Instant::now();
             let is_qq = c.kind == Kind::Qq;
@@ -2191,6 +2303,15 @@ impl App {
             });
             e.last_badge_sample = Some(now);
         }
+        if clear_close_toast {
+            self.pending_close_toast = None;
+        }
+        if !detached_closed.is_empty() {
+            for i in detached_closed.into_iter().rev() {
+                self.try_detach_closed_client(i);
+            }
+            self.flush_pending_close_toast();
+        }
         if refit_recovered {
             self.schedule_fit_retry(true);
         }
@@ -2208,7 +2329,7 @@ impl App {
         let Some(c) = self.current() else {
             return;
         };
-        if !c.valid() || c.parked() || !c.unread() {
+        if !c.valid() || c.parked() || c.hidden_by_close() || !c.unread() {
             return;
         }
         let is_qq = c.kind == Kind::Qq;
@@ -2301,7 +2422,7 @@ impl App {
             if c.hwnd == hwnd {
                 // 0ms 即时响应客户端最大化/最小化按钮，绝不等待 450ms 定时器轮询。
                 if IsIconic(c.hwnd) != 0 || IsZoomed(c.hwnd) != 0 {
-                    self.sync_client_control(i);
+                    let _ = self.sync_client_control(i);
                 } else {
                     self.handle_client_drag_event(i, event);
                 }
@@ -2310,7 +2431,7 @@ impl App {
         }
         if matches!(event, EVENT_SYSTEM_MINIMIZESTART | EVENT_OBJECT_HIDE) {
             if c.hwnd == hwnd {
-                self.sync_client_control(i);
+                let _ = self.sync_client_control(i);
             }
             return;
         }
@@ -2326,6 +2447,7 @@ impl App {
                 && GetWindowLongW(c.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0;
             if cleared_hidden {
                 c.set_hidden_by_close(false);
+                self.pending_close_toast = None;
             }
             if self_triggered || c.parked() {
                 return;
@@ -2677,7 +2799,11 @@ impl App {
     }
 
     unsafe fn focus_unread(&self, i: usize, after_current: bool) {
-        if let Some(c) = self.clients.get(i).filter(|c| c.valid()) {
+        if let Some(c) = self
+            .clients
+            .get(i)
+            .filter(|c| c.valid() && !c.hidden_by_close())
+        {
             if let Some(e) = &c.embedded {
                 let cancel_gen = client::cancel_focus_unread();
                 let _ = self.account_tx.try_send(client::UiaRequest::FocusUnread {
@@ -2693,19 +2819,27 @@ impl App {
         }
     }
 
+    unsafe fn focus_unread_by_id(&self, client_id: Option<u64>, after_current: bool) {
+        if let Some(id) = client_id {
+            if let Some(i) = self.index_of(id) {
+                self.focus_unread(i, after_current);
+            }
+        }
+    }
+
     unsafe fn open_from_tray(&mut self) {
         let target = self.pending();
+        let target_id = target.and_then(|i| self.clients.get(i)).map(|c| c.id);
         self.show(target);
-        if let Some(i) = target {
-            self.focus_unread(i, false);
-        }
+        self.focus_unread_by_id(target_id, false);
     }
 
     unsafe fn open_unread_explicit(&mut self) {
         let target = self.pending().or_else(|| self.best_unread());
+        let target_id = target.and_then(|i| self.clients.get(i)).map(|c| c.id);
         self.show(target);
-        if let Some(i) = target {
-            self.focus_unread(i, false);
+        if target.is_some() {
+            self.focus_unread_by_id(target_id, false);
         } else {
             self.show_toast("当前没有未读消息");
         }
@@ -2724,9 +2858,10 @@ impl App {
             }
             return;
         };
+        let target_id = self.clients[idx].id;
         // show() 在主窗口已可见时可能提前 return，务必显式补调 focus_unread。
         self.show(Some(idx));
-        self.focus_unread(idx, false);
+        self.focus_unread_by_id(Some(target_id), false);
     }
 
     unsafe fn next_unread_account_after(&mut self, start_idx: Option<usize>) {
@@ -2784,66 +2919,88 @@ impl App {
         client::cancel_focus_unread();
         KillTimer(self.host, PARK_TIMER);
         if let Some(i) = target.filter(|&i| i < self.clients.len()) {
-            if IsWindowVisible(self.host) != 0
-                && IsIconic(self.host) == 0
-                && self.active_index() != Some(i)
-            {
-                SetForegroundWindow(self.host);
-                self.select(i, true);
-                return;
-            }
-            if self.active_index() != Some(i) {
-                if let Some(old) = self.active_index().and_then(|p| self.clients.get(p)) {
-                    self.deactivate_client_to_host(old);
+            if self.clients[i].hidden_by_close() {
+                self.avoid_hidden_by_close(i);
+            } else {
+                if IsWindowVisible(self.host) != 0
+                    && IsIconic(self.host) == 0
+                    && self.active_index() != Some(i)
+                {
+                    SetForegroundWindow(self.host);
+                    self.select(i, true);
+                    self.flush_pending_close_toast();
+                    return;
                 }
-                KillTimer(self.host, FAST_BADGE_TIMER);
-                self.switch_quiet_at = Some(Instant::now());
+                if self.active_index() != Some(i) {
+                    if let Some(old) = self.active_index().and_then(|p| self.clients.get(p)) {
+                        self.deactivate_client_to_host(old);
+                    }
+                    KillTimer(self.host, FAST_BADGE_TIMER);
+                    self.switch_quiet_at = Some(Instant::now());
+                }
+                self.active_id = Some(self.clients[i].id);
+                self.focused_id = Some(self.clients[i].id);
+                self.sync_render();
             }
-            self.active_id = Some(self.clients[i].id);
-            self.focused_id = Some(self.clients[i].id);
-            self.sync_render();
         }
-        let mut was_hidden = false;
         if let Some(idx) = self.active_index() {
-            if self.clients[idx].embedded.is_some() {
-                was_hidden = self.clients[idx].hidden_by_close();
-                if was_hidden {
-                    self.clients[idx].set_hidden_by_close(false);
-                }
+            self.avoid_hidden_by_close(idx);
+        }
+        if let Some(idx) = self.active_index() {
+            if self.clients[idx].embedded.is_some() && !self.clients[idx].hidden_by_close() {
                 self.clients[idx].acknowledge();
                 let num = self.clients[idx].number;
                 self.tray_flash.acknowledge(num);
                 self.update_badges();
             }
         }
-        ShowWindow(
-            self.host,
-            if IsIconic(self.host) != 0 {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            },
-        );
-        SetForegroundWindow(self.host);
-        self.layout();
-        if let Some(idx) = self.active_index() {
-            if self.clients[idx].embedded.is_some() {
-                self.clients[idx].activate();
-                if was_hidden {
-                    self.schedule_fit_retry(true);
-                }
-                self.update_badges();
-                return;
-            }
+        let has_blocked_hidden = self.has_blocked_hidden_client();
+        if has_blocked_hidden {
+            SetWindowPos(
+                self.host,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        } else {
+            ShowWindow(
+                self.host,
+                if IsIconic(self.host) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+            SetForegroundWindow(self.host);
         }
-        SetFocus(self.host);
+        self.layout();
+        self.flush_pending_close_toast();
+        if !has_blocked_hidden {
+            if let Some(idx) = self.active_index() {
+                if self.clients[idx].embedded.is_some() && !self.clients[idx].hidden_by_close() {
+                    self.clients[idx].activate();
+                    self.update_badges();
+                    return;
+                }
+            }
+            SetFocus(self.host);
+        } else {
+            self.update_badges();
+        }
     }
 
     unsafe fn release(&mut self) -> bool {
         client::cancel_focus_unread();
         let mut ok = true;
         for c in &mut self.clients {
-            ok &= c.detach(&mut self.taskbar_badge, false);
+            ok &= if c.hidden_by_close() {
+                c.detach_keep_hidden(&mut self.taskbar_badge)
+            } else {
+                c.detach(&mut self.taskbar_badge, false)
+            };
         }
         if !ok {
             self.refresh_list();
@@ -3759,14 +3916,34 @@ impl App {
                                 c.embedded.is_some()
                                     && c.valid()
                                     && (cur_focus == c.hwnd || IsChild(c.hwnd, cur_focus) != 0)
-                                    && IsHungAppWindow(c.hwnd) != 0
+                                    && (c.hidden_by_close()
+                                        || IsHungAppWindow(c.hwnd) != 0
+                                        || !badge::pause_guard_for(
+                                            c.hwnd as usize,
+                                            Duration::ZERO,
+                                        )
+                                        .is_drained())
                             }));
                     if cur_focus != w && !focus_hung {
                         SetFocus(w);
                     }
                     self.deactivate_all();
+                    let has_blocked_child = self.has_blocked_hidden_client();
                     self.control_guard = Some(Instant::now());
-                    ShowWindow(w, SW_HIDE);
+                    if has_blocked_child {
+                        // 有子窗正卡在 PrintWindow 内时，同步 ShowWindow(SW_HIDE) 会经隐式输入队列等待该子窗。
+                        SetWindowPos(
+                            w,
+                            null_mut(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    } else {
+                        ShowWindow(w, SW_HIDE);
+                    }
                 } else {
                     self.command(desktop::EXIT, 0);
                 }
@@ -4690,7 +4867,12 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                 PostMessageW(w, m, wp, lp);
                 Some(0)
             }
-            WM_CLOSE | WM_COMMAND | WM_ENDSESSION => Some(0),
+            WM_CLOSE => {
+                // 重入期间收到的关闭请求不丢弃，待当前事件返回后再处理。
+                PostMessageW(w, m, wp, lp);
+                Some(0)
+            }
+            WM_COMMAND | WM_ENDSESSION => Some(0),
                 _ => None,
             }
         }
