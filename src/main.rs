@@ -17,7 +17,7 @@ use windows_sys::{
             Controls::WM_MOUSELEAVE,
             HiDpi::*,
             Input::KeyboardAndMouse::*,
-            Shell::{NIM_ADD, NIM_DELETE, NIM_MODIFY},
+            Shell::{NIM_DELETE, NIM_MODIFY},
             WindowsAndMessaging::*,
         },
     },
@@ -273,6 +273,7 @@ struct App {
     toast: Option<(String, Instant)>,
     toast_win: ui::ToastWindow,
     hover_card: ui::HoverCard,
+    tray_popup: ui::TrayUnreadPopup,
     tile_scales: HashMap<u64, f32>,
     text_alpha: f32,
     anim_last: Instant,
@@ -284,6 +285,9 @@ struct App {
     tray: bool,
     last_tray_open: Option<Instant>,
     skip_next_tray_up: bool,
+    tray_v4: bool,
+    tray_popup_available: bool,
+    last_tray_lbuttonup: Option<Instant>,
     pulse: notify::Pulse,
     taskbar_badge: notify::TaskbarBadge,
     native_click: notify::NativeClick,
@@ -346,7 +350,7 @@ impl App {
         let (account_tx, account_rx) = client::account_worker(host);
         let (update_tx, update_rx) = std::sync::mpsc::channel();
         let tray_flash = notify::TrayFlash::start(host);
-        let tray = desktop::tray(host, NIM_ADD, 0, false, pulse.icon());
+        let (tray, tray_v4) = desktop::tray_add(host, &[], pulse.icon());
         let hidden_startup =
             startup_args.startup && tray && startup_args.updated_from.is_none();
         let startup_auto_attach = hidden_startup && settings.auto_attach_enabled();
@@ -366,6 +370,7 @@ impl App {
             toast: None,
             toast_win: ui::ToastWindow::new(),
             hover_card: ui::HoverCard::new(),
+            tray_popup: ui::TrayUnreadPopup::new(),
             tile_scales: HashMap::new(),
             text_alpha: 1.0,
             anim_last: Instant::now(),
@@ -377,6 +382,9 @@ impl App {
             tray,
             last_tray_open: None,
             skip_next_tray_up: false,
+            tray_v4,
+            tray_popup_available: true,
+            last_tray_lbuttonup: None,
             pulse,
             taskbar_badge,
             native_click: notify::NativeClick::default(),
@@ -757,8 +765,9 @@ impl App {
         DeregisterShellHookWindow(host);
         self.pulse.sync(host, false);
         self.taskbar_badge.sync(host, 0);
+        self.tray_popup.hide();
         if self.tray {
-            desktop::tray(host, NIM_DELETE, 0, false, self.pulse.icon());
+            desktop::tray(host, NIM_DELETE, &[], self.pulse.icon(), false);
         }
         DestroyWindow(host);
     }
@@ -851,6 +860,7 @@ impl App {
             return;
         }
         self.hover_card.hide();
+        self.tray_popup.hide();
         self.pending_modal = Some(modal);
         PostMessageW(self.host, MODAL_TRIGGER, 0, 0);
     }
@@ -1151,10 +1161,18 @@ impl App {
         }
     }
 
-    fn has_unknown_unread(&self) -> bool {
-        self.clients
+    unsafe fn unread_items(&self) -> Vec<ui::ItemView> {
+        let raw = self
+            .clients
             .iter()
-            .any(|c| c.unread() && c.unread_count() == 0)
+            .filter(|c| c.embedded.is_some() && c.unread() && c.valid())
+            .map(ui::ItemView::from)
+            .collect();
+        desktop::rank_unread_items(raw)
+    }
+
+    fn use_custom_tray_popup(&self) -> bool {
+        self.tray_v4 && self.tray_popup_available
     }
 
     unsafe fn pending(&self) -> Option<usize> {
@@ -1180,12 +1198,23 @@ impl App {
         pick_unread_target(&candidates)
     }
 
-    unsafe fn update_tray(&self) {
-        let unread = self.unread();
-        let unknown = self.has_unknown_unread();
-        if self.tray && !desktop::tray(self.host, NIM_MODIFY, unread, unknown, self.pulse.icon()) {
-            desktop::tray(self.host, NIM_ADD, unread, unknown, self.pulse.icon());
+    unsafe fn update_tray(&mut self) {
+        let unread = self.unread_items();
+        if self.tray
+            && !desktop::tray(
+                self.host,
+                NIM_MODIFY,
+                &unread,
+                self.pulse.icon(),
+                self.use_custom_tray_popup(),
+            )
+        {
+            let (added, v4) = desktop::tray_add(self.host, &unread, self.pulse.icon());
+            if added {
+                self.tray_v4 = v4;
+            }
         }
+        self.tray_popup.update_items(self.host, self.dark, unread);
     }
 
     unsafe fn update_badges(&mut self) {
@@ -2594,6 +2623,24 @@ impl App {
         }
     }
 
+    unsafe fn open_unread_account(&mut self, client_id: u64) {
+        self.tray_popup.hide();
+        let states: Vec<(u64, bool, bool)> = self
+            .clients
+            .iter()
+            .map(|c| (c.id, c.embedded.is_some(), c.valid()))
+            .collect();
+        let Some(idx) = resolve_open_account_target(&states, client_id) else {
+            if IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0 {
+                self.show_toast("该账号已弹出或关闭");
+            }
+            return;
+        };
+        // show() 在主窗口已可见时可能提前 return，务必显式补调 focus_unread。
+        self.show(Some(idx));
+        self.focus_unread(idx, false);
+    }
+
     unsafe fn next_unread_account_after(&mut self, start_idx: Option<usize>) {
         let attached: Vec<usize> = self
             .clients
@@ -2714,6 +2761,10 @@ impl App {
         self.dark = self.settings.dark();
         client::set_pane_theme(self.dark);
         desktop::title_style(self.host, self.dark);
+        if self.tray_popup.is_visible() {
+            let unread = self.unread_items();
+            self.tray_popup.update_items(self.host, self.dark, unread);
+        }
         self.sync_render();
         for c in &self.clients {
             if let Some(e) = &c.embedded {
@@ -2859,8 +2910,9 @@ impl App {
                     DeregisterShellHookWindow(host);
                     self.pulse.sync(host, false);
                     self.taskbar_badge.sync(host, 0);
+                    self.tray_popup.hide();
                     if self.tray {
-                        desktop::tray(host, NIM_DELETE, 0, false, self.pulse.icon());
+                        desktop::tray(host, NIM_DELETE, &[], self.pulse.icon(), false);
                     }
                     DestroyWindow(host);
                 }
@@ -3581,13 +3633,14 @@ impl App {
             WM_CLOSE => {
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.save_window_rect();
+                let unread = self.unread_items();
                 if self.tray
                     && desktop::tray(
                         w,
                         NIM_MODIFY,
-                        self.unread(),
-                        self.has_unknown_unread(),
+                        &unread,
                         self.pulse.icon(),
+                        self.use_custom_tray_popup(),
                     )
                 {
                     self.clear_toast();
@@ -3604,12 +3657,41 @@ impl App {
             WM_ENDSESSION if wp != 0 => {
                 self.release();
             }
-            desktop::TRAY => match lp as u32 {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+            desktop::OPEN_ACCOUNT => {
+                self.open_unread_account(desktop::decode_client_id(wp, lp));
+            }
+            desktop::TRAY => match desktop::parse_tray_callback(self.tray_v4, wp, lp) {
+                desktop::TrayEvent::DoubleClick => {
+                    self.tray_popup.hide();
+                    let window_ms = tray_dblclick_window_ms(GetDoubleClickTime());
+                    let _ = should_ignore_tray_click(
+                        WM_LBUTTONDBLCLK,
+                        Instant::now(),
+                        &mut self.last_tray_open,
+                        &mut self.skip_next_tray_up,
+                        window_ms,
+                    );
+                    return Some(0);
+                }
+                desktop::TrayEvent::Select { from_nin_select } => {
+                    self.tray_popup.hide();
+                    let now = Instant::now();
+                    // v4 下单次左键点击会连续发 WM_LBUTTONUP + NIN_SELECT，仅跳过紧随其后的 NIN_SELECT。
+                    if from_nin_select {
+                        let dup = self.last_tray_lbuttonup.is_some_and(|last| {
+                            now.saturating_duration_since(last) < Duration::from_millis(80)
+                        });
+                        if dup {
+                            return Some(0);
+                        }
+                    } else {
+                        // 在双击防抖前记录时间戳，保证被吞掉的双击余振 UP 之后的配对 NIN_SELECT 也会被去重。
+                        self.last_tray_lbuttonup = Some(now);
+                    }
                     let window_ms = tray_dblclick_window_ms(GetDoubleClickTime());
                     if should_ignore_tray_click(
-                        lp as u32,
-                        Instant::now(),
+                        WM_LBUTTONUP,
+                        now,
                         &mut self.last_tray_open,
                         &mut self.skip_next_tray_up,
                         window_ms,
@@ -3618,20 +3700,57 @@ impl App {
                     }
                     self.open_from_tray();
                 }
-                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                desktop::TrayEvent::ContextMenu => {
+                    self.tray_popup.hide();
                     self.queue_modal(PendingModal::TrayMenu);
                 }
-                _ => (),
+                desktop::TrayEvent::PopupOpen(fallback_pt) => {
+                    if self.modal_open {
+                        self.tray_popup.hide();
+                    } else {
+                        let unread = self.unread_items();
+                        if unread.is_empty() {
+                            self.tray_popup.hide();
+                        } else if !self.tray_popup.show(
+                            w,
+                            self.dark,
+                            unread,
+                            desktop::tray_icon_rect(w),
+                            fallback_pt.map(|(x, y)| POINT { x, y }),
+                        ) {
+                            self.tray_popup_available = false;
+                            self.update_tray();
+                        }
+                    }
+                }
+                desktop::TrayEvent::PopupClose => {
+                    self.tray_popup.notify_popup_close();
+                }
+                desktop::TrayEvent::Ignore => (),
             },
             _ if m == self.taskbar_btn && m != 0 => {
                 self.taskbar_badge.reapply(w, self.total_unread());
             }
             _ if m == self.taskbar && m != 0 => {
-                let unread = self.unread();
-                let unknown = self.has_unknown_unread();
+                let unread = self.unread_items();
                 // 重建托盘时先尝试修改现有图标，避免重复创建图标，也不抢占前台焦点。
-                self.tray = desktop::tray(w, NIM_MODIFY, unread, unknown, self.pulse.icon())
-                    || desktop::tray(w, NIM_ADD, unread, unknown, self.pulse.icon());
+                if desktop::tray(
+                    w,
+                    NIM_MODIFY,
+                    &unread,
+                    self.pulse.icon(),
+                    self.use_custom_tray_popup(),
+                ) {
+                    self.tray = true;
+                    self.tray_v4 = desktop::tray_set_version_v4(w);
+                    if self.tray_v4 && !unread.is_empty() && self.tray_popup_available {
+                        let _ = desktop::tray(w, NIM_MODIFY, &unread, self.pulse.icon(), true);
+                    }
+                } else {
+                    let (added, v4) = desktop::tray_add(w, &unread, self.pulse.icon());
+                    self.tray = added;
+                    self.tray_v4 = v4;
+                }
                 self.hide_qq_tabs();
                 self.taskbar_badge.reapply(w, self.total_unread());
                 if !self.tray && IsWindowVisible(w) == 0 {
@@ -3667,7 +3786,7 @@ unsafe fn run_pending_modal(host: HWND) {
         client::set_pane_modal_open(true);
         let dark = app.dark;
         let theme = app.settings.theme;
-        let unread_total = app.total_unread();
+        let unread_items = app.unread_items();
         let only_unread = app.only_unread;
         let settings_snap = app.settings_snap(None);
         let manage_init = (app.manage_rows(), app.manage_summary());
@@ -3701,7 +3820,7 @@ unsafe fn run_pending_modal(host: HWND) {
             modal,
             dark,
             theme,
-            unread_total,
+            unread_items,
             only_unread,
             settings_snap,
             manage_init,
@@ -3713,7 +3832,7 @@ unsafe fn run_pending_modal(host: HWND) {
         modal,
         dark,
         theme,
-        unread_total,
+        unread_items,
         only_unread,
         settings_snap,
         manage_init,
@@ -3727,7 +3846,7 @@ unsafe fn run_pending_modal(host: HWND) {
     let mut do_exit = false;
     match modal {
         PendingModal::TrayMenu => {
-            desktop::menu(host, theme, dark, unread_total, None);
+            desktop::menu(host, theme, dark, &unread_items, None);
         }
         PendingModal::SettingsDialog => {
             let next = dialogs::show_settings(
@@ -4432,6 +4551,7 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                 Some(s.as_ref()?.pulse_bits)
             }),
             desktop::TRAY
+            | desktop::OPEN_ACCOUNT
             | ui::SELECT
             | ui::MOVE
             | CLIENT_EVENT
@@ -4725,6 +4845,12 @@ fn pick_unread_target(candidates: &[(usize, u32)]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+fn resolve_open_account_target(clients: &[(u64, bool, bool)], target_id: u64) -> Option<usize> {
+    clients
+        .iter()
+        .position(|&(id, embedded, valid)| id == target_id && embedded && valid)
+}
+
 fn next_free_number(clients: &[Client]) -> usize {
     (1usize..)
         .find(|&n| !clients.iter().any(|c| c.number == n))
@@ -4822,6 +4948,26 @@ fn unread_target_prefers_higher_count_then_sidebar_order() {
     assert_eq!(pick_unread_target(&[(0, 3), (1, 3), (2, 1)]), Some(0));
     // 纯红点保底计 1，同为红点按侧栏顺序优先
     assert_eq!(pick_unread_target(&[(1, 1), (2, 1)]), Some(1));
+}
+
+#[test]
+fn open_account_target_checks_stable_id_embedded_and_valid() {
+    let clients = [
+        (100u64, true, true),
+        (200u64, false, true),  // 已弹出
+        (300u64, true, false),  // 窗口已失效/退出
+        (400u64, true, true),
+    ];
+    assert_eq!(resolve_open_account_target(&clients, 100), Some(0));
+    assert_eq!(resolve_open_account_target(&clients, 400), Some(3));
+    assert_eq!(resolve_open_account_target(&clients, 200), None);
+    assert_eq!(resolve_open_account_target(&clients, 300), None);
+    assert_eq!(resolve_open_account_target(&clients, 999), None);
+
+    // 侧栏拖拽重排后按稳定 ID 仍精准路由到新下标，而非错位旧下标。
+    let reordered = [(400u64, true, true), (100u64, true, true)];
+    assert_eq!(resolve_open_account_target(&reordered, 400), Some(0));
+    assert_eq!(resolve_open_account_target(&reordered, 100), Some(1));
 }
 
 #[cfg(test)]

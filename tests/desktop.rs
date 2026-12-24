@@ -5965,3 +5965,216 @@ fn qq_fast_badge_clear_respects_quiet_and_switch_cooldown() {
         );
     });
 }
+
+#[test]
+fn tray_unread_popup_and_per_account_context_menu() {
+    test_desktop("tray-unread-popup", |exe, mock, label| unsafe {
+        // 启动最小 Shell_TrayWnd 让 NIM_ADD + NIM_SETVERSION(NOTIFYICON_VERSION_4) 走真实生产路径。
+        let desk = GetThreadDesktop(GetCurrentThreadId()) as usize;
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let tray_thread = thread::spawn(move || {
+            assert_ne!(SetThreadDesktop(desk as HDESK), 0);
+            let inst = GetModuleHandleW(null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(mock_shell_tray_proc),
+                hInstance: inst,
+                lpszClassName: w!("Shell_TrayWnd"),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                w!("Shell_TrayWnd"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                inst,
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let _ = tx.send(hwnd as usize);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+        let tray_wnd = rx.recv().unwrap() as HWND;
+
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let qq_proc = spawn(&qq, "--exact mock_qq", label);
+        let mut q1 = null_mut();
+        let mut q_extra = null_mut();
+        wait_for("tray popup QQ ready", || {
+            q1 = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            q_extra = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            !q1.is_null() && !q_extra.is_null()
+        });
+        ShowWindowAsync(q_extra, SW_HIDE);
+        wait_for("tray popup extra QQ hidden", || IsWindowVisible(q_extra) == 0);
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("tray popup attached 3 accounts", || {
+            IsWindowVisible(host) != 0
+                && list_count(host) == 3
+                && [wx1, wx2, q1].iter().all(|&w| GetAncestor(w, GA_ROOT) == host)
+        });
+
+        let idx_of = |target: HWND| -> usize {
+            (0..3)
+                .find(|&i| send(host, QUERY_STATE, 7, i as isize) == target as usize)
+                .unwrap()
+        };
+        let idx_wx1 = idx_of(wx1);
+        let idx_wx2 = idx_of(wx2);
+        let idx_q1 = idx_of(q1);
+
+        // 切到 wx1，给 wx2 配微信未读会话(102)与 5 条未读，给 q1 配 QQ 未读会话(202)与 120 条未读（显示 99+），
+        // 再给 wx1 制造未知数量未读提醒（红点/闪烁，显示「新消息」）。
+        send(host, WM_APP + 4, idx_wx1, 0);
+        wait_for("wx1 active initially", || active_idx(host) == idx_wx1 as isize);
+
+        send(wx2, MOCK_SESSIONS, 1, 0);
+        send(q1, MOCK_SESSIONS, 2, 0);
+        send(wx2, WM_SETTEXT, 0, w!("微信 (5)") as _);
+        send(q1, WM_SETTEXT, 0, w!("QQ (120)") as _);
+        let shell = RegisterWindowMessageW(w!("SHELLHOOK"));
+        send(host, shell, (HSHELL_HIGHBIT | HSHELL_REDRAW) as _, wx1 as _);
+        wait_for("all 3 accounts unread ready", || {
+            (send(host, WM_APP + 7, 0, 0) >> 8) >= 126
+        });
+
+        // 隐藏主窗口至托盘，模拟真实托盘悬停 v4 NIN_POPUPOPEN（wp 传锚点坐标，lp=MAKELONG(NIN_POPUPOPEN, 1)）。
+        send(host, WM_CLOSE, 0, 0);
+        assert_eq!(IsWindowVisible(host), 0);
+        let nin_popupopen_lp = ((1usize << 16) | 0x0406usize) as isize;
+        let anchor_wp = (960usize & 0xffff) | ((680usize & 0xffff) << 16);
+
+        // 1) 浅色未读浮层展示与帧导出
+        send(host, WM_COMMAND, 205, 0);
+        PostMessageW(host, WM_APP + 1, anchor_wp, nin_popupopen_lp);
+        let mut popup = null_mut();
+        wait_for("light tray unread popup visible", || {
+            popup = FindWindowW(w!("FocusWindow.TrayUnreadPopup"), null());
+            !popup.is_null() && IsWindowVisible(popup) != 0
+        });
+        PostMessageW(popup, WM_MOUSEMOVE, 0, 0);
+        thread::sleep(Duration::from_millis(60));
+        frame(popup, "tray_unread_popup_light");
+
+        // 2) 切深色，浮层原地更新并导出深色帧（先发 WM_MOUSEMOVE 保活防止超过 220ms 离开关闭）
+        PostMessageW(popup, WM_MOUSEMOVE, 0, 0);
+        send(host, WM_COMMAND, 206, 0);
+        wait_for("dark tray unread popup stays visible", || IsWindowVisible(popup) != 0);
+        thread::sleep(Duration::from_millis(60));
+        frame(popup, "tray_unread_popup_dark");
+
+        // 2.5) Esc 关闭浮层
+        send(popup, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("Esc hides tray unread popup", || IsWindowVisible(popup) == 0);
+
+        // 3) 重新打开并单击浮层第 2 行（按有效未读数降序：第 0 行 QQ 120 -> 第 1 行 wx2 5 -> 第 2 行 wx1 新消息）
+        PostMessageW(host, WM_APP + 1, anchor_wp, nin_popupopen_lp);
+        wait_for("tray popup reopened for click", || IsWindowVisible(popup) != 0);
+        let dpi = GetDpiForWindow(popup).max(96) as i32;
+        let row1_y = (34 + 6 + 48 + 24) * dpi / 96;
+        let click_lp = (80isize & 0xffff) | ((row1_y as isize) << 16);
+        PostMessageW(popup, WM_MOUSEMOVE, 0, click_lp);
+        PostMessageW(popup, WM_LBUTTONUP, 0, click_lp);
+        wait_for("click popup row 1 opens wx2 and focuses session 102", || {
+            IsWindowVisible(host) != 0
+                && IsWindowVisible(popup) == 0
+                && active_idx(host) == idx_wx2 as isize
+                && send(wx2, MOCK_LAST_SESSION, 0, 0) == 102
+        });
+
+        // 4) 再次打开浮层并验证双击（WM_LBUTTONDBLCLK）打开第 0 行 QQ 且聚焦会话 202
+        send(q1, MOCK_LAST_SESSION, 1, 0);
+        PostMessageW(host, WM_APP + 1, anchor_wp, nin_popupopen_lp);
+        wait_for("tray popup reopened for dblclick", || IsWindowVisible(popup) != 0);
+        let row0_y = (34 + 6 + 24) * dpi / 96;
+        let row0_lp = (80isize & 0xffff) | ((row0_y as isize) << 16);
+        PostMessageW(popup, WM_MOUSEMOVE, 0, row0_lp);
+        PostMessageW(popup, WM_LBUTTONDBLCLK, 0, row0_lp);
+        PostMessageW(popup, WM_LBUTTONUP, 0, row0_lp);
+        wait_for("dblclick popup row 0 opens qq and focuses session 202", || {
+            IsWindowVisible(popup) == 0
+                && active_idx(host) == idx_q1 as isize
+                && send(q1, MOCK_LAST_SESSION, 0, 0) == 202
+        });
+
+        // 5) 方案 B：托盘右键菜单按账号拆分未读项，导出浅色/深色帧并验证点击直达 wx2
+        send(wx2, MOCK_LAST_SESSION, 1, 0);
+        send(host, WM_COMMAND, 205, 0);
+        let ctx_lp = ((1usize << 16) | WM_CONTEXTMENU as usize) as isize;
+        PostMessageW(host, WM_APP + 1, anchor_wp, ctx_lp);
+        let mut tray_menu = null_mut();
+        wait_for("light tray menu with unread accounts", || {
+            tray_menu = FindWindowW(w!("FocusWindow.Popover"), null());
+            !tray_menu.is_null() && IsWindowVisible(tray_menu) != 0
+        });
+        thread::sleep(Duration::from_millis(60));
+        frame(tray_menu, "tray_menu_unread_light");
+        send(tray_menu, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("light tray menu closed", || IsWindow(tray_menu) == 0);
+
+        send(host, WM_COMMAND, 206, 0);
+        PostMessageW(host, WM_APP + 1, anchor_wp, ctx_lp);
+        wait_for("dark tray menu with unread accounts", || {
+            tray_menu = FindWindowW(w!("FocusWindow.Popover"), null());
+            !tray_menu.is_null() && IsWindowVisible(tray_menu) != 0
+        });
+        thread::sleep(Duration::from_millis(60));
+        frame(tray_menu, "tray_menu_unread_dark");
+        // 菜单结构：pad(6) + 恢复窗口(36) + Divider(9) + Header(26) + QQ(36) + wx2(36)
+        let mdpi = GetDpiForWindow(tray_menu).max(96) as i32;
+        let menu_wx2_y = (6 + 36 + 9 + 26 + 36 + 18) * mdpi / 96;
+        let menu_lp = (80isize & 0xffff) | ((menu_wx2_y as isize) << 16);
+        PostMessageW(tray_menu, WM_LBUTTONUP, 0, menu_lp);
+        wait_for("clicking tray menu unread wx2 switches and focuses 102", || {
+            IsWindow(tray_menu) == 0
+                && active_idx(host) == idx_wx2 as isize
+                && send(wx2, MOCK_LAST_SESSION, 0, 0) == 102
+        });
+
+        // 6) 所有未读归零后：已打开的浮层自动隐藏，再触发 NIN_POPUPOPEN 不再弹出
+        PostMessageW(host, WM_APP + 1, anchor_wp, nin_popupopen_lp);
+        wait_for("popup visible before clearing unread", || IsWindowVisible(popup) != 0);
+        send(wx2, WM_SETTEXT, 0, w!("微信") as _);
+        send(q1, WM_SETTEXT, 0, w!("QQ (0)") as _);
+        send(host, WM_APP + 4, idx_wx1, 0); // acknowledge wx1
+        wait_for("popup auto-hides when unread drops to zero", || {
+            (send(host, WM_APP + 7, 0, 0) >> 8) == 0 && IsWindowVisible(popup) == 0
+        });
+        PostMessageW(host, WM_APP + 1, anchor_wp, nin_popupopen_lp);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            IsWindowVisible(popup),
+            0,
+            "NIN_POPUPOPEN with zero unread must keep custom popup hidden"
+        );
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        PostMessageW(tray_wnd, WM_CLOSE, 0, 0);
+        tray_thread.join().unwrap();
+        drop(wx1_proc);
+        drop(wx2_proc);
+        drop(qq_proc);
+        let _ = fs::remove_file(&qq);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: tray v4 unread popup (light/dark, click/dblclick, auto-hide) and per-account context menu");
+    });
+}
