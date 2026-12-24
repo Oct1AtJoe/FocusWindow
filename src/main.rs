@@ -1268,14 +1268,14 @@ impl App {
         let area = ui::embed_area(self.host, self.settings.collapsed);
         let active_idx = self.active_index();
         for (i, c) in self.clients.iter_mut().enumerate() {
-            if c.embedded.is_some() && c.valid() {
+            if c.embedded.is_some() && c.valid() && !c.hidden_by_close() {
                 let was_parked = c.parked();
                 match c.sync_surface(self.host, live, active_idx == Some(i), area) {
                     client::SurfaceSync::Restored => outcome.restored = true,
                     client::SurfaceSync::Deferred => {
                         outcome.deferred = true;
-                        // PrintWindow 未排空时立即中止，避免对后续客户端重复等待超时。
-                        break;
+                        // 单窗 PrintWindow 未排空时继续同步其余窗口，避免卡死窗拖死全局。
+                        continue;
                     }
                     client::SurfaceSync::Unchanged => {}
                 }
@@ -1333,16 +1333,14 @@ impl App {
         };
         if sync.deferred {
             self.deferred_work.get_or_insert(DeferredWork::SyncOnly);
-            self.sync_render();
             self.schedule_fit_retry(false);
-            return false;
-        }
-        if self.deferred_work == Some(DeferredWork::SyncOnly) {
+        } else if self.deferred_work == Some(DeferredWork::SyncOnly) {
             self.deferred_work = None;
         }
         let reorder = reorder || sync.restored;
         self.sync_render();
-        if IsIconic(self.host) != 0 {
+        if IsIconic(self.host) != 0 || IsWindowVisible(self.host) == 0 {
+            KillTimer(self.host, FIT_TIMER);
             return sync.restored;
         }
         let area = ui::embed_area(self.host, self.settings.collapsed);
@@ -1401,13 +1399,20 @@ impl App {
 
     unsafe fn refit_embedded(&mut self) {
         KillTimer(self.host, FIT_TIMER);
-        if self.resizing || IsIconic(self.host) != 0 {
+        if self.resizing || IsIconic(self.host) != 0 || IsWindowVisible(self.host) == 0 {
             return;
         }
         let mut need_retry = false;
         if let Some(work) = self.deferred_work {
-            let pause = badge::pause_guard(Duration::ZERO);
-            if pause.is_drained() {
+            let ready = match work {
+                DeferredWork::Switch { .. } => self
+                    .current()
+                    .is_none_or(|c| {
+                        badge::pause_guard_for(c.hwnd as usize, Duration::ZERO).is_drained()
+                    }),
+                DeferredWork::SyncOnly => true,
+            };
+            if ready {
                 self.deferred_work = None;
                 self.finish_deferred_work(work);
             } else {
@@ -1465,17 +1470,16 @@ impl App {
             .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
         if action == client::ControlAction::Refit && IsIconic(self.host) == 0 {
             if let Some(c) = self.clients.get(i) {
-                c.fit_child();
+                if !c.hidden_by_close() {
+                    c.fit_child();
+                }
             }
             return;
         }
         if !host_active || !is_current || guarded || self.modal_open {
             if let Some(c) = self.clients.get(i) {
-                if IsIconic(c.hwnd) != 0 || IsZoomed(c.hwnd) != 0 {
+                if !c.hidden_by_close() && (IsIconic(c.hwnd) != 0 || IsZoomed(c.hwnd) != 0) {
                     ShowWindowAsync(c.hwnd, SW_RESTORE);
-                }
-                if GetWindowLongW(c.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
-                    ShowWindowAsync(c.hwnd, SW_SHOWNOACTIVATE);
                 }
             }
             return;
@@ -1504,11 +1508,11 @@ impl App {
                 );
             }
             client::ControlAction::Close => {
-                if let Some(c) = self.clients.get(i) {
-                    if IsWindow(c.hwnd) != 0 {
-                        if GetWindowLongW(c.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
-                            ShowWindowAsync(c.hwnd, SW_SHOWNOACTIVATE);
-                        }
+                if let Some(c) = self.clients.get_mut(i) {
+                    if IsWindow(c.hwnd) != 0 && !c.hidden_by_close() {
+                        c.set_hidden_by_close(true);
+                        KillTimer(self.host, FIT_TIMER);
+                        KillTimer(self.host, FAST_BADGE_TIMER);
                         self.control_guard = Some(Instant::now());
                         PostMessageW(self.host, WM_CLOSE, 0, 0);
                     }
@@ -1561,9 +1565,23 @@ impl App {
                 .embedded
                 .as_ref()
                 .is_none_or(|e| IsWindowVisible(e.pane) != 0 && !self.clients[i].parked());
+        let was_hidden = activate && self.clients[i].hidden_by_close();
+        if was_hidden {
+            self.clients[i].set_hidden_by_close(false);
+        }
         if switching {
-            let pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
-            if !pause.is_drained() {
+            let new_hwnd = self.clients[i].hwnd as usize;
+            let old_hwnd = prev_idx.map(|p| self.clients[p].hwnd as usize);
+            let pause_new = badge::pause_guard_for(new_hwnd, badge::PAUSE_WAIT_TIMEOUT);
+            let pause_old = old_hwnd
+                .filter(|&h| h != new_hwnd)
+                .map(|h| badge::pause_guard_for(h, badge::PAUSE_WAIT_TIMEOUT));
+            let pair_drained = pause_new.is_drained()
+                && pause_old.as_ref().is_none_or(|p| p.is_drained());
+            if !pair_drained {
+                if was_hidden {
+                    self.clients[i].set_hidden_by_close(true);
+                }
                 self.deferred_work = Some(DeferredWork::Switch { activate });
                 self.sync_render();
                 let area = ui::embed_area(self.host, self.settings.collapsed);
@@ -1581,10 +1599,38 @@ impl App {
                 return;
             }
             self.deferred_work = None;
-            if self.sync_surfaces().deferred {
+            let live = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
+            let area = ui::embed_area(self.host, self.settings.collapsed);
+            let mut pair_deferred = false;
+            if let Some(p) = prev_idx {
+                if p != i
+                    && self.clients[p].embedded.is_some()
+                    && self.clients[p].valid()
+                    && !self.clients[p].hidden_by_close()
+                    && matches!(
+                        self.clients[p].sync_surface(self.host, live, false, area),
+                        client::SurfaceSync::Deferred
+                    )
+                {
+                    pair_deferred = true;
+                }
+            }
+            if self.clients[i].embedded.is_some()
+                && self.clients[i].valid()
+                && !self.clients[i].hidden_by_close()
+                && matches!(
+                    self.clients[i].sync_surface(self.host, live, true, area),
+                    client::SurfaceSync::Deferred
+                )
+            {
+                pair_deferred = true;
+            }
+            if pair_deferred {
+                if was_hidden {
+                    self.clients[i].set_hidden_by_close(true);
+                }
                 self.deferred_work = Some(DeferredWork::Switch { activate });
                 self.sync_render();
-                let area = ui::embed_area(self.host, self.settings.collapsed);
                 InvalidateRect(
                     self.host,
                     &RECT {
@@ -1598,7 +1644,6 @@ impl App {
                 self.schedule_fit_retry(true);
                 return;
             }
-            let area = ui::embed_area(self.host, self.settings.collapsed);
             self.position_clients(area, true);
             // 只重绘左侧悬浮栏区域，绝不闪右侧已嵌入客户端。
             InvalidateRect(
@@ -1612,8 +1657,14 @@ impl App {
                 0,
             );
         } else if !already_laid_out {
-            let pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
+            let pause = badge::pause_guard_for(
+                self.clients[i].hwnd as usize,
+                badge::PAUSE_WAIT_TIMEOUT,
+            );
             if !pause.is_drained() {
+                if was_hidden {
+                    self.clients[i].set_hidden_by_close(true);
+                }
                 self.deferred_work = Some(DeferredWork::Switch { activate });
                 self.sync_render();
                 if IsIconic(self.host) == 0 {
@@ -2013,7 +2064,7 @@ impl App {
             return false;
         }
         let name = self.clients[idx].name();
-        if self.clients[idx].valid() {
+        if self.clients[idx].valid() && IsHungAppWindow(self.clients[idx].hwnd) == 0 {
             SetForegroundWindow(self.clients[idx].hwnd);
         }
         self.settings.remember(&self.clients);
@@ -2052,13 +2103,23 @@ impl App {
         if self.resizing || self.clients.is_empty() {
             return;
         }
+        let host_live = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
+        let hide_grace = !host_live
+            && self
+                .control_guard
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(220));
         if let Some(work) = self.deferred_work {
-            let pause = badge::pause_guard(Duration::ZERO);
-            if pause.is_drained() {
+            let ready = match work {
+                DeferredWork::Switch { .. } => self.current().is_none_or(|c| {
+                    badge::pause_guard_for(c.hwnd as usize, Duration::ZERO).is_drained()
+                }),
+                DeferredWork::SyncOnly => true,
+            };
+            if ready {
                 self.deferred_work = None;
                 self.finish_deferred_work(work);
             }
-        } else {
+        } else if !hide_grace {
             let sync = self.sync_surfaces();
             if sync.deferred {
                 self.deferred_work.get_or_insert(DeferredWork::SyncOnly);
@@ -2071,11 +2132,20 @@ impl App {
             self.sync_client_control(i);
         }
         let mut changed = false;
-        let host_live = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
+        let mut refit_recovered = false;
         let active_idx = self.active_index();
         for (i, c) in self.clients.iter_mut().enumerate() {
             if c.embedded.is_none() || !c.valid() {
                 continue;
+            }
+            if c.hidden_by_close()
+                && GetWindowLongW(c.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0
+            {
+                c.set_hidden_by_close(false);
+                if host_live && active_idx == Some(i) {
+                    c.fit_child();
+                    refit_recovered = true;
+                }
             }
             c.sync_pending_screen_pos();
             c.hide_qq_tab(&mut self.taskbar_badge, false);
@@ -2083,6 +2153,9 @@ impl App {
                 if c.set_count(n) {
                     changed = true;
                 }
+            }
+            if c.hidden_by_close() {
+                continue;
             }
             let now = Instant::now();
             let is_qq = c.kind == Kind::Qq;
@@ -2117,6 +2190,9 @@ impl App {
                 allow_full: is_parked || (active_idx == Some(i) && host_live),
             });
             e.last_badge_sample = Some(now);
+        }
+        if refit_recovered {
+            self.schedule_fit_retry(true);
         }
         if changed {
             self.update_badges();
@@ -2159,7 +2235,7 @@ impl App {
         }) {
             return;
         }
-        if !c.valid() || c.parked() || !c.unread() {
+        if !c.valid() || c.parked() || c.hidden_by_close() || !c.unread() {
             return;
         }
         let Some(e) = &mut c.embedded else {
@@ -2242,7 +2318,16 @@ impl App {
             .control_guard
             .is_some_and(|t| t.elapsed() < Duration::from_millis(400));
         if event == EVENT_OBJECT_SHOW {
-            if c.hwnd != hwnd || self_triggered || c.parked() {
+            if c.hwnd != hwnd {
+                return;
+            }
+            // 用户真点原生托盘恢复时即便仍在 400ms self_triggered 窗内也要立即复位 hidden_by_close。
+            let cleared_hidden = c.hidden_by_close()
+                && GetWindowLongW(c.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+            if cleared_hidden {
+                c.set_hidden_by_close(false);
+            }
+            if self_triggered || c.parked() {
                 return;
             }
             if IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0 {
@@ -2251,6 +2336,9 @@ impl App {
                 if had_pending {
                     self.focus_unread(i, false);
                 }
+            } else if cleared_hidden {
+                c.fit_child();
+                self.schedule_fit_retry(true);
             }
             return;
         }
@@ -2715,8 +2803,13 @@ impl App {
             self.focused_id = Some(self.clients[i].id);
             self.sync_render();
         }
+        let mut was_hidden = false;
         if let Some(idx) = self.active_index() {
             if self.clients[idx].embedded.is_some() {
+                was_hidden = self.clients[idx].hidden_by_close();
+                if was_hidden {
+                    self.clients[idx].set_hidden_by_close(false);
+                }
                 self.clients[idx].acknowledge();
                 let num = self.clients[idx].number;
                 self.tray_flash.acknowledge(num);
@@ -2736,6 +2829,9 @@ impl App {
         if let Some(idx) = self.active_index() {
             if self.clients[idx].embedded.is_some() {
                 self.clients[idx].activate();
+                if was_hidden {
+                    self.schedule_fit_retry(true);
+                }
                 self.update_badges();
                 return;
             }
@@ -3602,7 +3698,18 @@ impl App {
                 self.sync_client_positions();
                 return None;
             }
-            WM_SHOWWINDOW | WM_DISPLAYCHANGE => {
+            WM_SHOWWINDOW if wp == 0 => {
+                KillTimer(w, FIT_TIMER);
+                KillTimer(w, FAST_BADGE_TIMER);
+                SetTimer(w, PARK_TIMER, 220, None);
+                return None;
+            }
+            WM_SHOWWINDOW => {
+                KillTimer(w, PARK_TIMER);
+                PostMessageW(w, RESIZE, 0, 0);
+                return None;
+            }
+            WM_DISPLAYCHANGE => {
                 PostMessageW(w, RESIZE, 0, 0);
                 return None;
             }
@@ -3632,6 +3739,7 @@ impl App {
             WM_SETTINGCHANGE | WM_THEMECHANGED => self.theme(),
             WM_CLOSE => {
                 KillTimer(w, FAST_BADGE_TIMER);
+                KillTimer(w, FIT_TIMER);
                 self.save_window_rect();
                 let unread = self.unread_items();
                 if self.tray
@@ -3644,7 +3752,16 @@ impl App {
                     )
                 {
                     self.clear_toast();
-                    if GetFocus() != w {
+                    let cur_focus = GetFocus();
+                    let focus_hung = !cur_focus.is_null()
+                        && (IsHungAppWindow(cur_focus) != 0
+                            || self.clients.iter().any(|c| {
+                                c.embedded.is_some()
+                                    && c.valid()
+                                    && (cur_focus == c.hwnd || IsChild(c.hwnd, cur_focus) != 0)
+                                    && IsHungAppWindow(c.hwnd) != 0
+                            }));
+                    if cur_focus != w && !focus_hung {
                         SetFocus(w);
                     }
                     self.deactivate_all();

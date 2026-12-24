@@ -47,6 +47,9 @@ const MOCK_CANCEL_COUNT: u32 = WM_APP + 16;
 const MOCK_DELAY_POS: u32 = WM_APP + 17;
 const MOCK_MIN_SIZE: u32 = WM_APP + 18;
 const MOCK_SIZE_INFO: u32 = WM_APP + 19;
+const MOCK_TRAY_HIDE_MODE: u32 = WM_APP + 20;
+const MOCK_TRAY_RESUME: u32 = WM_APP + 21;
+const MOCK_VIS_STATS: u32 = WM_APP + 22;
 
 unsafe extern "system" fn mock_list_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     if m == WM_COMMAND {
@@ -366,9 +369,25 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             _ => 0,
         },
         WM_WINDOWPOSCHANGING => {
+            let wp_ptr = lp as *mut WINDOWPOS;
+            if !wp_ptr.is_null() {
+                let vis = (GetWindowLongW(w, GWL_STYLE) as u32 & WS_VISIBLE) != 0;
+                let flags = (*wp_ptr).flags;
+                if (flags & SWP_SHOWWINDOW) != 0 && !vis {
+                    let cnt = (GetPropW(w, w!("MOW_SHOW_CNT")) as usize).saturating_add(1);
+                    SetPropW(w, w!("MOW_SHOW_CNT"), cnt as HANDLE);
+                    if (flags & SWP_NOACTIVATE) != 0 {
+                        let na = (GetPropW(w, w!("MOW_NOACT_SHOW_CNT")) as usize).saturating_add(1);
+                        SetPropW(w, w!("MOW_NOACT_SHOW_CNT"), na as HANDLE);
+                    }
+                }
+                if (flags & SWP_HIDEWINDOW) != 0 && vis {
+                    let cnt = (GetPropW(w, w!("MOW_HIDE_CNT")) as usize).saturating_add(1);
+                    SetPropW(w, w!("MOW_HIDE_CNT"), cnt as HANDLE);
+                }
+            }
             let delay_ms = GetPropW(w, w!("MOW_DELAY_POS_MS")) as u64;
             if delay_ms > 0 && (GetWindowLongW(w, GWL_STYLE) as u32 & WS_CHILD) != 0 {
-                let wp_ptr = lp as *mut WINDOWPOS;
                 if !wp_ptr.is_null() && ((*wp_ptr).flags & SWP_NOSIZE) == 0 {
                     let now = GetTickCount64();
                     let until = GetPropW(w, w!("MOW_DELAY_UNTIL")) as u64;
@@ -979,8 +998,32 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
         }
         MOCK_HIDE => {
             ShowWindow(w, SW_HIDE);
+            if GetPropW(w, w!("MOW_TRAY_HIDE_MODE")) as usize != 0 {
+                NotifyWinEvent(EVENT_OBJECT_HIDE, w, OBJID_WINDOW, 0);
+            }
             0
         }
+        MOCK_TRAY_HIDE_MODE => {
+            SetPropW(w, w!("MOW_TRAY_HIDE_MODE"), wp as HANDLE);
+            0
+        }
+        MOCK_TRAY_RESUME => {
+            ShowWindow(w, SW_SHOW);
+            NotifyWinEvent(EVENT_OBJECT_SHOW, w, OBJID_WINDOW, 0);
+            0
+        }
+        MOCK_VIS_STATS => match wp {
+            0 => GetPropW(w, w!("MOW_HIDE_CNT")) as isize,
+            1 => GetPropW(w, w!("MOW_SHOW_CNT")) as isize,
+            2 => GetPropW(w, w!("MOW_NOACT_SHOW_CNT")) as isize,
+            3 => {
+                RemovePropW(w, w!("MOW_HIDE_CNT"));
+                RemovePropW(w, w!("MOW_SHOW_CNT"));
+                RemovePropW(w, w!("MOW_NOACT_SHOW_CNT"));
+                0
+            }
+            _ => 0,
+        },
         MOCK_TRAY => {
             let wc = WNDCLASSW {
                 hInstance: GetModuleHandleW(null()),
@@ -2526,11 +2569,16 @@ fn isolated_desktop() {
             let still_running =
                 WaitForSingleObject(tray_app.0.hProcess, 150) != WAIT_OBJECT_0;
             if still_running && IsWindow(tray_host) != 0 {
-                assert_ne!(GetWindowLongW(second, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+                // 方案 A1：零反拉，藏托盘期间被关闭的子窗保持 WS_VISIBLE == 0，恢复宿主时再由 activate() SW_SHOW。
+                assert_eq!(GetWindowLongW(second, GWL_STYLE) as u32 & WS_VISIBLE, 0);
                 send(tray_host, WM_APP + 1, 1, WM_LBUTTONUP as _);
-                wait_for("tray restores host", || IsWindowVisible(tray_host) != 0);
+                wait_for("tray restores host and child", || {
+                    IsWindowVisible(tray_host) != 0
+                        && (GetWindowLongW(second, GWL_STYLE) as u32 & WS_VISIBLE) != 0
+                        && IsWindowVisible(second) != 0
+                });
                 send(tray_host, WM_COMMAND, 202, 0);
-                println!("PASS: child close hides host to tray, restores child and exits");
+                println!("PASS: child close hides host to tray without bounce, restores child and exits");
             } else {
                 println!("No tray on this desktop: verified child close -> host exit fallback");
             }
@@ -6527,5 +6575,212 @@ fn wechat_dual_parked_pop_out_preserves_and_reveals_state() {
         drop(wx2_proc);
         let _ = fs::remove_file(exe.with_extension("json"));
         println!("PASS: dual wechat parked pop-out preserves normal state, reveals minimized/minnoactive/max-min, rejects SW_HIDE, and exit keeps minimized restore");
+    });
+}
+
+#[test]
+fn child_close_hide_to_tray_state_machine_and_recovery() {
+    test_desktop("a1-close-state", |exe, mock, label| unsafe {
+        let desk = GetThreadDesktop(GetCurrentThreadId()) as usize;
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        let tray_thread = thread::spawn(move || {
+            assert_ne!(SetThreadDesktop(desk as HDESK), 0);
+            let inst = GetModuleHandleW(null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(mock_shell_tray_proc),
+                hInstance: inst,
+                lpszClassName: w!("Shell_TrayWnd"),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                w!("Shell_TrayWnd"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                inst,
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let _ = tx.send(hwnd as usize);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+        let tray_wnd = rx.recv().unwrap() as HWND;
+
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+        send(wx1, MOCK_SUB_RENDER, 3, 0);
+        send(wx2, MOCK_SUB_RENDER, 3, 0);
+        send(wx1, MOCK_TRAY_HIDE_MODE, 1, 0);
+        send(wx2, MOCK_TRAY_HIDE_MODE, 1, 0);
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("host attaches both HW wechat windows", || {
+            IsWindowVisible(host) != 0
+                && list_count(host) == 2
+                && GetAncestor(wx1, GA_ROOT) == host
+                && GetAncestor(wx2, GA_ROOT) != host
+        });
+        let idx1 = (0..2)
+            .find(|&i| send(host, QUERY_STATE, 7, i as isize) == wx1 as usize)
+            .unwrap();
+        send(host, WM_APP + 4, idx1, 0);
+        wait_for("wx1 selected and live", || {
+            active_idx(host) == idx1 as isize
+                && in_host(host, wx1)
+                && GetAncestor(wx1, GA_ROOT) == host
+        });
+        // 等待 attach 300ms 保护窗结束，确保 MOCK_HIDE 真实走 ControlAction::Close。
+        thread::sleep(Duration::from_millis(360));
+        send(wx1, MOCK_VIS_STATS, 3, 0);
+
+        // 1) 点子窗自带 × 藏入自身托盘：零 SW_SHOWNOACTIVATE 反拉、0~150ms 不迁离屏、1.2s 内无乒乓且标题监听存活。
+        let hide_at = Instant::now();
+        PostMessageW(wx1, MOCK_HIDE, 0, 0);
+        wait_for("child close hides host to tray", || {
+            IsWindowVisible(host) == 0 && WaitForSingleObject(app.0.hProcess, 0) == WAIT_TIMEOUT
+        });
+        assert_eq!(GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+        assert_eq!(
+            GetAncestor(wx1, GA_ROOT),
+            host,
+            "hidden_by_close child must not be parked immediately"
+        );
+        SetWindowTextW(wx1, w!("微信 (3)"));
+        let mut saw_unread = false;
+        while hide_at.elapsed() < Duration::from_millis(1200) {
+            assert_eq!(
+                GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE,
+                0,
+                "wx1 must stay hidden without reverse SW_SHOWNOACTIVATE"
+            );
+            assert_eq!(
+                GetAncestor(wx1, GA_ROOT),
+                host,
+                "hidden_by_close wx1 must not be force-parked during 1.2s watch"
+            );
+            assert_eq!(send(wx1, MOCK_VIS_STATS, 2, 0), 0, "zero SWP_NOACTIVATE show");
+            assert_eq!(send(wx1, MOCK_VIS_STATS, 1, 0), 0, "zero unexpected show");
+            assert_eq!(send(wx1, MOCK_VIS_STATS, 0, 0), 1, "single hide without ping-pong");
+            if (send(host, WM_APP + 7, 0, 0) >> 8) == 3 {
+                saw_unread = true;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(saw_unread, "title unread tracking must stay alive while hidden_by_close");
+
+        let size_aligned = |w: HWND| {
+            let pane = GetParent(w);
+            if pane.is_null() {
+                return false;
+            }
+            let (mut pr, mut cr) = (RECT::default(), RECT::default());
+            GetWindowRect(pane, &mut pr) != 0
+                && GetClientRect(w, &mut cr) != 0
+                && cr.right == pr.right - pr.left
+                && cr.bottom == pr.bottom - pr.top
+        };
+
+        // 2) 隐藏期间改宿主尺寸，再从 Focus Window 托盘主动恢复：SW_SHOW 显露并重贴合尺寸。
+        let hr = rect(host);
+        SetWindowPos(
+            host,
+            null_mut(),
+            hr.left,
+            hr.top,
+            (hr.right - hr.left) + 96,
+            (hr.bottom - hr.top) + 64,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("tray show restores wx1 and refits container", || {
+            IsWindowVisible(host) != 0
+                && (GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE) != 0
+                && IsWindowVisible(wx1) != 0
+                && GetAncestor(wx1, GA_ROOT) == host
+                && size_aligned(wx1)
+        });
+        // 注：Win32 对 WS_CHILD 调 ShowWindow(SW_SHOW) 内部也会附带 SWP_NOACTIVATE，
+        // 阶段 1 已证明隐藏期间零显示/零反拉；此处断言主动恢复仅显示一次且无乒乓。
+        assert_eq!(send(wx1, MOCK_VIS_STATS, 1, 0), 1);
+        assert_eq!(send(wx1, MOCK_VIS_STATS, 0, 0), 1);
+
+        // 3) 再次点自带 × 隐藏，超过 400ms 后模拟原生托盘恢复（MOCK_TRAY_RESUME）。
+        thread::sleep(Duration::from_millis(300));
+        send(wx1, MOCK_VIS_STATS, 3, 0);
+        PostMessageW(wx1, MOCK_HIDE, 0, 0);
+        wait_for("second child close hides host", || {
+            IsWindowVisible(host) == 0
+                && (GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE) == 0
+        });
+        thread::sleep(Duration::from_millis(480));
+        send(wx1, MOCK_TRAY_RESUME, 0, 0);
+        wait_for("native tray resume wakes host and refits wx1", || {
+            IsWindowVisible(host) != 0
+                && (GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE) != 0
+                && IsWindowVisible(wx1) != 0
+                && size_aligned(wx1)
+        });
+        // 隐藏祖先下调 ShowWindow(SW_SHOW) 时 Win32 仅置位 WS_VISIBLE 而不必发 SWP_SHOWWINDOW，故此处验证 <= 1 且无乒乓。
+        assert!(send(wx1, MOCK_VIS_STATS, 1, 0) <= 1);
+        assert_eq!(send(wx1, MOCK_VIS_STATS, 0, 0), 1);
+
+        // 4) 400ms 守卫期内原生托盘恢复也必须立即复位可见态，后续从 Focus Window 托盘打开不再空白。
+        thread::sleep(Duration::from_millis(300));
+        send(wx1, MOCK_VIS_STATS, 3, 0);
+        PostMessageW(wx1, MOCK_HIDE, 0, 0);
+        wait_for("third child close hides host", || {
+            IsWindowVisible(host) == 0
+                && (GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE) == 0
+        });
+        send(wx1, MOCK_TRAY_RESUME, 0, 0);
+        thread::sleep(Duration::from_millis(500));
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("host restore after in-guard native resume shows wx1", || {
+            IsWindowVisible(host) != 0
+                && (GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE) != 0
+                && IsWindowVisible(wx1) != 0
+                && size_aligned(wx1)
+        });
+        assert!(send(wx1, MOCK_VIS_STATS, 1, 0) <= 1);
+        assert_eq!(send(wx1, MOCK_VIS_STATS, 0, 0), 1);
+
+        // 5) 直接 WM_CLOSE 藏宿主：0~120ms 内不 0ms RESIZE->park，过 220ms PARK_TIMER 后再安全离屏停靠。
+        let close_at = Instant::now();
+        send(host, WM_CLOSE, 0, 0);
+        assert_eq!(IsWindowVisible(host), 0);
+        while close_at.elapsed() < Duration::from_millis(120) {
+            assert_eq!(
+                GetAncestor(wx1, GA_ROOT),
+                host,
+                "WM_CLOSE must defer parking via PARK_TIMER instead of 0ms RESIZE"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        wait_for("non-closed HW wx1 parks after PARK_TIMER", || {
+            GetAncestor(wx1, GA_ROOT) != host
+        });
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        PostMessageW(tray_wnd, WM_CLOSE, 0, 0);
+        tray_thread.join().unwrap();
+        drop(wx1_proc);
+        drop(wx2_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: A1 zero SW_SHOWNOACTIVATE bounce, deferred WM_CLOSE park, unread liveness, and tray/native recovery");
     });
 }

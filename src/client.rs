@@ -317,6 +317,7 @@ pub struct Embedded {
     pub pane: HWND,
     pub surface: HWND,
     pub parked: bool,
+    pub hidden_by_close: bool,
     pub last_badge_sample: Option<Instant>,
     gpu_child_missing_since: Option<(Instant, u8)>,
     pub attached_at: u64,
@@ -857,6 +858,7 @@ impl Client {
             pane,
             surface: null_mut(),
             parked: false,
+            hidden_by_close: false,
             last_badge_sample: None,
             gpu_child_missing_since: None,
             attached_at: 0,
@@ -1012,12 +1014,13 @@ impl Client {
         reveal_if_minimized: bool,
     ) -> bool {
         let Some(e) = &self.embedded else { return true };
-        let pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
+        let pause = badge::pause_guard_for(self.hwnd as usize, badge::PAUSE_WAIT_TIMEOUT);
         if !pause.is_drained() {
             return false;
         }
         if self.valid() {
-            if IsHungAppWindow(self.hwnd) == 0 {
+            let hung = IsHungAppWindow(self.hwnd) != 0;
+            if !hung {
                 PostMessageW(self.hwnd, WM_CANCELMODE, 0, 0);
             }
             ShowWindow(e.pane, SW_HIDE);
@@ -1029,42 +1032,42 @@ impl Client {
                 }
                 return false;
             }
-            e.restore(self.hwnd, reveal_if_minimized);
-            if IsWindowVisible(self.hwnd) != 0
-                && IsIconic(self.hwnd) == 0
-                && IsHungAppWindow(self.hwnd) == 0
-            {
-                if let Some(cr) = client_screen_rect(self.hwnd) {
-                    PostMessageW(
+            // 目标窗口无响应时跳过同步还原与重绘，避免拖死全局弹出/退出。
+            if !hung {
+                e.restore(self.hwnd, reveal_if_minimized);
+                if IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 {
+                    if let Some(cr) = client_screen_rect(self.hwnd) {
+                        PostMessageW(
+                            self.hwnd,
+                            WM_MOVE,
+                            0,
+                            pack_screen_point(cr.left, cr.top),
+                        );
+                    }
+                    let mut cr = RECT::default();
+                    if GetClientRect(self.hwnd, &mut cr) != 0 && cr.right > 0 && cr.bottom > 0 {
+                        let size_type = if IsZoomed(self.hwnd) != 0 {
+                            SIZE_MAXIMIZED
+                        } else {
+                            SIZE_RESTORED
+                        };
+                        PostMessageW(
+                            self.hwnd,
+                            WM_SIZE,
+                            size_type as usize,
+                            pack_size(cr.right, cr.bottom),
+                        );
+                    }
+                    RedrawWindow(
                         self.hwnd,
-                        WM_MOVE,
-                        0,
-                        pack_screen_point(cr.left, cr.top),
+                        null(),
+                        null_mut(),
+                        RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
                     );
                 }
-                let mut cr = RECT::default();
-                if GetClientRect(self.hwnd, &mut cr) != 0 && cr.right > 0 && cr.bottom > 0 {
-                    let size_type = if IsZoomed(self.hwnd) != 0 {
-                        SIZE_MAXIMIZED
-                    } else {
-                        SIZE_RESTORED
-                    };
-                    PostMessageW(
-                        self.hwnd,
-                        WM_SIZE,
-                        size_type as usize,
-                        pack_size(cr.right, cr.bottom),
-                    );
+                if self.kind == Kind::Qq && IsWindowVisible(self.hwnd) != 0 {
+                    taskbar.set_tab(self.hwnd, true);
                 }
-                RedrawWindow(
-                    self.hwnd,
-                    null(),
-                    null_mut(),
-                    RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
-                );
-            }
-            if self.kind == Kind::Qq && IsWindowVisible(self.hwnd) != 0 {
-                taskbar.set_tab(self.hwnd, true);
             }
         }
         DestroyWindow(e.pane);
@@ -1082,6 +1085,17 @@ impl Client {
     }
     pub fn parked(&self) -> bool {
         self.embedded.as_ref().is_some_and(|e| e.parked)
+    }
+    pub fn hidden_by_close(&self) -> bool {
+        self.embedded.as_ref().is_some_and(|e| e.hidden_by_close)
+    }
+    pub fn set_hidden_by_close(&mut self, hidden: bool) {
+        if let Some(e) = &mut self.embedded {
+            e.hidden_by_close = hidden;
+            if hidden {
+                e.last_screen_pos.set(None);
+            }
+        }
     }
     // 硬件渲染子窗或最小化的子窗可能不响应 WM_PRINT。给它们独立的合成表面，
     // 只移动本进程的容器，客户端的直接父窗口不变。返回是否需要重新布局。
@@ -1137,7 +1151,7 @@ impl Client {
             if !e.parked {
                 return SurfaceSync::Unchanged;
             }
-            let pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
+            let pause = badge::pause_guard_for(self.hwnd as usize, badge::PAUSE_WAIT_TIMEOUT);
             if !pause.is_drained() {
                 return SurfaceSync::Deferred;
             }
@@ -1188,7 +1202,7 @@ impl Client {
             }
             return SurfaceSync::Unchanged;
         }
-        let pause = badge::pause_guard(badge::PAUSE_WAIT_TIMEOUT);
+        let pause = badge::pause_guard_for(self.hwnd as usize, badge::PAUSE_WAIT_TIMEOUT);
         if !pause.is_drained() {
             return SurfaceSync::Deferred;
         }
@@ -1336,7 +1350,8 @@ impl Client {
         };
         let mut pane_r = RECT::default();
         // 新容器在首次布局前为 1×1 占位尺寸，禁止按占位尺寸缩放客户端。
-        if (self.parked() && self.kind != Kind::Qq)
+        if e.hidden_by_close
+            || (self.parked() && self.kind != Kind::Qq)
             || !self.valid()
             || GetWindowRect(e.pane, &mut pane_r) == 0
             || pane_r.right - pane_r.left <= 1
@@ -1347,9 +1362,6 @@ impl Client {
         }
         if IsIconic(self.hwnd) != 0 || IsZoomed(self.hwnd) != 0 {
             ShowWindowAsync(self.hwnd, SW_RESTORE);
-        }
-        if GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
-            ShowWindowAsync(self.hwnd, SW_SHOWNOACTIVATE);
         }
         if self
             .content_rect()
@@ -1539,8 +1551,24 @@ impl Client {
         if IsHungAppWindow(self.hwnd) != 0 {
             return;
         }
-        if IsWindowVisible(self.hwnd) == 0 {
-            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        let style_hidden = GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0;
+        let was_hidden = self.embedded.as_ref().is_some_and(|e| e.hidden_by_close)
+            || style_hidden
+            || IsWindowVisible(self.hwnd) == 0;
+        if was_hidden {
+            ShowWindow(
+                self.hwnd,
+                if IsIconic(self.hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+            if let Some(e) = &mut self.embedded {
+                e.hidden_by_close = false;
+                e.last_screen_pos.set(None);
+            }
+            self.fit_child();
         }
         let focused = self.focus_embedded();
         if self.kind == Kind::Qq {
@@ -2036,7 +2064,7 @@ unsafe fn capture_avatar_from_rect(
         let len = right as usize * bottom as usize * 4;
         std::ptr::write_bytes(bits, 0, len);
         let result = if IntersectClipRect(dc, left, top, right, bottom) > 1 {
-            let printed = if let Some(_pw) = badge::try_enter_print_window() {
+            let printed = if let Some(_pw) = badge::try_enter_print_window_for(hwnd as usize) {
                 PrintWindow(target, dc, flags) != 0 && GdiFlush() != 0
             } else {
                 false
