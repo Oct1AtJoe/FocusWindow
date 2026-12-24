@@ -130,6 +130,180 @@ pub fn set_pane_theme(dark: bool) {
 const PANE_KIND_WECHAT: isize = 1;
 const PANE_KIND_QQ: isize = 2;
 
+// 微信 4.2.x 客户区右上角关闭按钮实测几何（96 DPI 下 44×40 DIP，贴客户区右边界与顶边）。
+const WECHAT_CLOSE_BTN_W_DIP: i32 = 44;
+const WECHAT_CLOSE_BTN_H_DIP: i32 = 40;
+const OVERLAY_CLASS: *const u16 = w!("FocusWindow.CloseOverlay");
+const OVERLAY_HOST_PROP: *const u16 = w!("FocusWindow.CloseOverlayHost");
+const OVERLAY_LAYERED_PROP: *const u16 = w!("FocusWindow.CloseOverlayLayered");
+
+unsafe fn paint_close_overlay_fallback(w: HWND, dc: HDC) {
+    let dark = PANE_DARK.load(Ordering::Relaxed);
+    let mut r = RECT::default();
+    GetClientRect(w, &mut r);
+    let bg = CreateSolidBrush(ui::colorref(if dark { 0x1F1F1F } else { 0xF3F3F3 }));
+    FillRect(dc, &r, bg);
+    DeleteObject(bg as _);
+    let fg = if dark { 0xD0D0D0 } else { 0x3A3A3A };
+    let pen = CreatePen(PS_SOLID, 1, ui::colorref(fg));
+    let old = SelectObject(dc, pen as _);
+    let cx = (r.left + r.right) / 2;
+    let cy = (r.top + r.bottom) / 2;
+    let d = 5;
+    MoveToEx(dc, cx - d, cy - d, null_mut());
+    LineTo(dc, cx + d, cy + d);
+    MoveToEx(dc, cx + d, cy - d, null_mut());
+    LineTo(dc, cx - d, cy + d);
+    SelectObject(dc, old);
+    DeleteObject(pen as _);
+}
+
+unsafe extern "system" fn close_overlay_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    match m {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(w, &mut ps);
+            // 有 DWM 时用近透明 layered 子窗透出微信原生 ×；无 DWM 的隔离桌面回退自绘匹配 ×。
+            if GetPropW(w, OVERLAY_LAYERED_PROP).is_null() {
+                paint_close_overlay_fallback(w, dc);
+            }
+            EndPaint(w, &ps);
+            0
+        }
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        WM_NCHITTEST => HTCLIENT as isize,
+        WM_LBUTTONUP => {
+            // 命中微信自带 × 区域：仅通知宿主自身收至 Focus 托盘，绝不把点击透传给微信。
+            let host = GetPropW(w, OVERLAY_HOST_PROP) as HWND;
+            if !host.is_null() && IsWindow(host) != 0 {
+                PostMessageW(host, WM_CLOSE, 0, 0);
+            }
+            0
+        }
+        WM_LBUTTONDOWN
+        | WM_LBUTTONDBLCLK
+        | WM_RBUTTONDOWN
+        | WM_RBUTTONUP
+        | WM_MBUTTONDOWN
+        | WM_MBUTTONUP => 0,
+        _ => DefWindowProcW(w, m, wp, lp),
+    }
+}
+
+unsafe fn ensure_overlay_class() -> *const u16 {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        let wc = WNDCLASSW {
+            hInstance: GetModuleHandleW(null()),
+            lpfnWndProc: Some(close_overlay_proc),
+            lpszClassName: OVERLAY_CLASS,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+    });
+    OVERLAY_CLASS
+}
+
+unsafe fn create_close_overlay(pane: HWND, host: HWND) -> HWND {
+    let class = ensure_overlay_class();
+    let inst = GetModuleHandleW(null());
+    let mut overlay = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        class,
+        null(),
+        WS_CHILD | WS_CLIPSIBLINGS,
+        0,
+        0,
+        1,
+        1,
+        pane,
+        null_mut(),
+        inst,
+        null(),
+    );
+    let mut layered = !overlay.is_null();
+    if overlay.is_null() {
+        // 隔离桌面等无 DWM 环境不支持 layered 子窗，回退普通子窗自绘 ×。
+        overlay = CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            class,
+            null(),
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0,
+            0,
+            1,
+            1,
+            pane,
+            null_mut(),
+            inst,
+            null(),
+        );
+        layered = false;
+    }
+    if overlay.is_null() {
+        return null_mut();
+    }
+    if layered && SetLayeredWindowAttributes(overlay, 0, 1, LWA_ALPHA) != 0 {
+        SetPropW(overlay, OVERLAY_LAYERED_PROP, 1 as HANDLE);
+    }
+    SetPropW(overlay, OVERLAY_HOST_PROP, host as HANDLE);
+    overlay
+}
+
+unsafe fn find_close_overlay(pane: HWND) -> HWND {
+    let mut child = GetWindow(pane, GW_CHILD);
+    while !child.is_null() {
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32);
+        if n > 0 {
+            let name = String::from_utf16_lossy(&class[..n as usize]);
+            if name == "FocusWindow.CloseOverlay" {
+                return child;
+            }
+        }
+        child = GetWindow(child, GW_HWNDNEXT);
+    }
+    null_mut()
+}
+
+// 取 pane 下真正的客户端子窗（跳过关闭覆盖窗），供点击聚焦判断使用。
+unsafe fn pane_client_child(pane: HWND) -> HWND {
+    let mut child = GetWindow(pane, GW_CHILD);
+    while !child.is_null() {
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32);
+        if n > 0 {
+            let name = String::from_utf16_lossy(&class[..n as usize]);
+            if name != "FocusWindow.CloseOverlay" {
+                return child;
+            }
+        }
+        child = GetWindow(child, GW_HWNDNEXT);
+    }
+    null_mut()
+}
+
+unsafe fn overlay_hit_click(pane: HWND, lp: isize) -> bool {
+    let overlay = find_close_overlay(pane);
+    if overlay.is_null() || IsWindowVisible(overlay) == 0 {
+        return false;
+    }
+    let mut pt = POINT {
+        x: (lp & 0xffff) as i16 as i32,
+        y: ((lp >> 16) & 0xffff) as i16 as i32,
+    };
+    if ClientToScreen(pane, &mut pt) == 0 {
+        return false;
+    }
+    let mut r = RECT::default();
+    GetWindowRect(overlay, &mut r) != 0
+        && pt.x >= r.left
+        && pt.x < r.right
+        && pt.y >= r.top
+        && pt.y < r.bottom
+}
+
 unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     match m {
         WM_ERASEBKGND => {
@@ -182,13 +356,17 @@ unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                 }
                 let parent = GetParent(w);
                 if !parent.is_null() {
+                    // 关闭覆盖窗命中时由覆盖窗自行通知宿主收托盘，不触发 pane 聚焦/PANE_CLICK。
+                    if overlay_hit_click(w, lp) {
+                        return DefWindowProcW(w, m, wp, lp);
+                    }
                     if IsWindowVisible(w) != 0
                         && IsWindowVisible(parent) != 0
                         && IsIconic(parent) == 0
                         && IsWindowEnabled(parent) != 0
                         && GetWindowLongW(parent, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE == 0
                     {
-                        let child = GetWindow(w, GW_CHILD);
+                        let child = pane_client_child(w);
                         if !child.is_null()
                             && IsWindowVisible(child) != 0
                             && IsHungAppWindow(child) == 0
@@ -316,6 +494,7 @@ pub struct Client {
 pub struct Embedded {
     pub pane: HWND,
     pub surface: HWND,
+    pub overlay: HWND,
     pub parked: bool,
     pub hidden_by_close: bool,
     pub last_badge_sample: Option<Instant>,
@@ -857,6 +1036,7 @@ impl Client {
         let mut saved = Embedded {
             pane,
             surface: null_mut(),
+            overlay: null_mut(),
             parked: false,
             hidden_by_close: false,
             last_badge_sample: None,
@@ -967,6 +1147,9 @@ impl Client {
                     SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
                 saved.attached_at = GetTickCount64();
+                if self.kind == Kind::WeChat {
+                    saved.overlay = create_close_overlay(pane, host);
+                }
                 self.generation = next_generation();
                 self.failed = None;
                 self.embedded = Some(saved);
@@ -1013,6 +1196,17 @@ impl Client {
         taskbar: &mut notify::TaskbarBadge,
         reveal_if_minimized: bool,
     ) -> bool {
+        self.detach_inner(taskbar, reveal_if_minimized, false)
+    }
+    pub unsafe fn detach_keep_hidden(&mut self, taskbar: &mut notify::TaskbarBadge) -> bool {
+        self.detach_inner(taskbar, false, true)
+    }
+    unsafe fn detach_inner(
+        &mut self,
+        taskbar: &mut notify::TaskbarBadge,
+        reveal_if_minimized: bool,
+        keep_hidden: bool,
+    ) -> bool {
         let Some(e) = &self.embedded else { return true };
         let pause = badge::pause_guard_for(self.hwnd as usize, badge::PAUSE_WAIT_TIMEOUT);
         if !pause.is_drained() {
@@ -1024,7 +1218,12 @@ impl Client {
                 PostMessageW(self.hwnd, WM_CANCELMODE, 0, 0);
             }
             ShowWindow(e.pane, SW_HIDE);
-            SetParent(self.hwnd, null_mut());
+            let target_parent = if !e.orig_parent.is_null() && IsWindow(e.orig_parent) != 0 {
+                e.orig_parent
+            } else {
+                null_mut()
+            };
+            SetParent(self.hwnd, target_parent);
             // 有外部窗口仍在容器内时，绝不能销毁容器或离屏 surface（避免误杀 owned 弹窗）。
             if GetParent(self.hwnd) == e.pane {
                 if !e.parked {
@@ -1034,39 +1233,67 @@ impl Client {
             }
             // 目标窗口无响应时跳过同步还原与重绘，避免拖死全局弹出/退出。
             if !hung {
-                e.restore(self.hwnd, reveal_if_minimized);
-                if IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 {
-                    if let Some(cr) = client_screen_rect(self.hwnd) {
-                        PostMessageW(
-                            self.hwnd,
-                            WM_MOVE,
-                            0,
-                            pack_screen_point(cr.left, cr.top),
-                        );
-                    }
-                    let mut cr = RECT::default();
-                    if GetClientRect(self.hwnd, &mut cr) != 0 && cr.right > 0 && cr.bottom > 0 {
-                        let size_type = if IsZoomed(self.hwnd) != 0 {
-                            SIZE_MAXIMIZED
-                        } else {
-                            SIZE_RESTORED
-                        };
-                        PostMessageW(
-                            self.hwnd,
-                            WM_SIZE,
-                            size_type as usize,
-                            pack_size(cr.right, cr.bottom),
-                        );
-                    }
-                    RedrawWindow(
+                if keep_hidden {
+                    let policy = 0i32; // DWMNCRP_USEWINDOWSTYLE
+                    windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
                         self.hwnd,
-                        null(),
-                        null_mut(),
-                        RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+                        2,
+                        (&policy as *const i32).cast(),
+                        4,
                     );
-                }
-                if self.kind == Kind::Qq && IsWindowVisible(self.hwnd) != 0 {
-                    taskbar.set_tab(self.hwnd, true);
+                    let cur_visible =
+                        GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+                    let style = if cur_visible {
+                        e.style | WS_VISIBLE
+                    } else {
+                        e.style & !WS_VISIBLE
+                    };
+                    set_style(self.hwnd, GWL_EXSTYLE, e.exstyle);
+                    set_style(self.hwnd, GWL_STYLE, style);
+                    SetWindowPos(
+                        self.hwnd,
+                        null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                } else {
+                    e.restore(self.hwnd, reveal_if_minimized);
+                    if IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 {
+                        if let Some(cr) = client_screen_rect(self.hwnd) {
+                            PostMessageW(
+                                self.hwnd,
+                                WM_MOVE,
+                                0,
+                                pack_screen_point(cr.left, cr.top),
+                            );
+                        }
+                        let mut cr = RECT::default();
+                        if GetClientRect(self.hwnd, &mut cr) != 0 && cr.right > 0 && cr.bottom > 0 {
+                            let size_type = if IsZoomed(self.hwnd) != 0 {
+                                SIZE_MAXIMIZED
+                            } else {
+                                SIZE_RESTORED
+                            };
+                            PostMessageW(
+                                self.hwnd,
+                                WM_SIZE,
+                                size_type as usize,
+                                pack_size(cr.right, cr.bottom),
+                            );
+                        }
+                        RedrawWindow(
+                            self.hwnd,
+                            null(),
+                            null_mut(),
+                            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+                        );
+                    }
+                    if self.kind == Kind::Qq && IsWindowVisible(self.hwnd) != 0 {
+                        taskbar.set_tab(self.hwnd, true);
+                    }
                 }
             }
         }
@@ -1360,6 +1587,12 @@ impl Client {
         {
             return true;
         }
+        // 兜底：若微信自身清除了 WS_VISIBLE（非覆盖窗路径），宿主可见时异步恢复显示，避免恢复宿主后空白。
+        if self.kind == Kind::WeChat
+            && GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0
+        {
+            ShowWindowAsync(self.hwnd, SW_SHOW);
+        }
         if IsIconic(self.hwnd) != 0 || IsZoomed(self.hwnd) != 0 {
             ShowWindowAsync(self.hwnd, SW_RESTORE);
         }
@@ -1454,7 +1687,8 @@ impl Client {
         reorder: bool,
     ) {
         let Some(e) = &self.embedded else { return };
-        if self.parked() || !self.valid() {
+        if e.hidden_by_close || self.parked() || !self.valid() {
+            self.sync_close_overlay(false);
             return;
         }
         if resizing && !active {
@@ -1462,7 +1696,21 @@ impl Client {
         }
         let (width, height) = (area.right - area.left, area.bottom - area.top);
         if !visible {
-            ShowWindow(e.pane, SW_HIDE);
+            if badge::pause_guard_for(self.hwnd as usize, Duration::ZERO).is_drained() {
+                ShowWindow(e.pane, SW_HIDE);
+            } else {
+                // 子窗正卡在 PrintWindow 内时，同步 ShowWindow(SW_HIDE) 会经隐式输入队列等待该子窗。
+                SetWindowPos(
+                    e.pane,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            self.sync_close_overlay(false);
             return;
         }
         // 缩放期间不改 Z-order 且不发跨进程 SetWindowPos，松手后再一次性异步贴合，彻底防止 AB-BA 死锁。
@@ -1488,6 +1736,48 @@ impl Client {
         if !resizing {
             self.fit_child();
         }
+        self.sync_close_overlay(true);
+    }
+    // 微信关闭覆盖窗：贴在 pane 客户区右上角 × 区域之上，只在宿主可见、当前窗口未停靠时显示。
+    unsafe fn sync_close_overlay(&self, visible: bool) {
+        let Some(e) = &self.embedded else { return };
+        if self.kind != Kind::WeChat || e.overlay.is_null() || IsWindow(e.overlay) == 0 {
+            return;
+        }
+        let show = visible
+            && !e.parked
+            && !e.hidden_by_close
+            && self.valid()
+            && IsWindowVisible(e.pane) != 0;
+        if !show {
+            if IsWindowVisible(e.overlay) != 0 {
+                ShowWindow(e.overlay, SW_HIDE);
+            }
+            return;
+        }
+        let mut pane_client = RECT::default();
+        if GetClientRect(e.pane, &mut pane_client) == 0 {
+            return;
+        }
+        let (width, height) = (pane_client.right, pane_client.bottom);
+        let dpi = GetDpiForWindow(e.pane).max(96) as i32;
+        let bw = ui::scale(WECHAT_CLOSE_BTN_W_DIP, dpi);
+        let bh = ui::scale(WECHAT_CLOSE_BTN_H_DIP, dpi);
+        if width <= bw || height <= bh {
+            if IsWindowVisible(e.overlay) != 0 {
+                ShowWindow(e.overlay, SW_HIDE);
+            }
+            return;
+        }
+        SetWindowPos(
+            e.overlay,
+            HWND_TOP,
+            width - bw,
+            0,
+            bw,
+            bh,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
     }
     pub unsafe fn focus_embedded(&self) -> bool {
         let Some(e) = &self.embedded else {
@@ -1537,7 +1827,13 @@ impl Client {
         }
     }
     pub unsafe fn activate(&mut self) {
-        if !self.valid() {
+        if !self.valid() || self.hidden_by_close() {
+            return;
+        }
+        // 已嵌入客户端自身清除了 WS_VISIBLE（如点自带 × 藏入原生托盘锁态），严禁强拉外壳。
+        if self.embedded.is_some()
+            && GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0
+        {
             return;
         }
         self.acknowledge();
@@ -1550,25 +1846,6 @@ impl Client {
         }
         if IsHungAppWindow(self.hwnd) != 0 {
             return;
-        }
-        let style_hidden = GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_VISIBLE == 0;
-        let was_hidden = self.embedded.as_ref().is_some_and(|e| e.hidden_by_close)
-            || style_hidden
-            || IsWindowVisible(self.hwnd) == 0;
-        if was_hidden {
-            ShowWindow(
-                self.hwnd,
-                if IsIconic(self.hwnd) != 0 {
-                    SW_RESTORE
-                } else {
-                    SW_SHOW
-                },
-            );
-            if let Some(e) = &mut self.embedded {
-                e.hidden_by_close = false;
-                e.last_screen_pos.set(None);
-            }
-            self.fit_child();
         }
         let focused = self.focus_embedded();
         if self.kind == Kind::Qq {

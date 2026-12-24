@@ -50,6 +50,22 @@ const MOCK_SIZE_INFO: u32 = WM_APP + 19;
 const MOCK_TRAY_HIDE_MODE: u32 = WM_APP + 20;
 const MOCK_TRAY_RESUME: u32 = WM_APP + 21;
 const MOCK_VIS_STATS: u32 = WM_APP + 22;
+const MOCK_BLOCK_PRINT: u32 = WM_APP + 23;
+
+unsafe fn maybe_block_print(root: HWND) {
+    if root.is_null() || GetPropW(root, w!("MOW_BLOCK_PRINT")) as usize == 0 {
+        return;
+    }
+    RemovePropW(root, w!("MOW_BLOCK_PRINT"));
+    ShowWindow(root, SW_HIDE);
+    NotifyWinEvent(EVENT_OBJECT_HIDE, root, OBJID_WINDOW, 0);
+    let name = utf(&format!("Local\\FocusWindowPrintHold_{:x}", root as usize));
+    let ev = OpenEventW(0x0010_0000 /* SYNCHRONIZE */, 0, name.as_ptr());
+    if !ev.is_null() {
+        WaitForSingleObject(ev, 5000);
+        CloseHandle(ev);
+    }
+}
 
 unsafe extern "system" fn mock_list_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     if m == WM_COMMAND {
@@ -250,6 +266,9 @@ unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -
     let has_digit = badge_val == 2;
     match m {
         WM_PAINT => {
+            if !parent.is_null() {
+                maybe_block_print(parent);
+            }
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
             paint_mock_badge(w, dc, has_dot);
@@ -261,6 +280,9 @@ unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -
             0
         }
         WM_PRINTCLIENT | WM_PRINT => {
+            if !parent.is_null() {
+                maybe_block_print(parent);
+            }
             if GetWindowLongPtrW(w, GWLP_USERDATA) == 0 {
                 paint_mock_badge(w, wp as HDC, has_dot);
                 if has_digit {
@@ -545,6 +567,7 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             0
         }
         WM_PRINTCLIENT | WM_PRINT => {
+            maybe_block_print(w);
             let dc = wp as HDC;
             if !GetPropW(w, w!("MOW_BLACK")).is_null() {
                 let mut r = RECT::default();
@@ -1024,6 +1047,10 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             }
             _ => 0,
         },
+        MOCK_BLOCK_PRINT => {
+            SetPropW(w, w!("MOW_BLOCK_PRINT"), wp as HANDLE);
+            0
+        }
         MOCK_TRAY => {
             let wc = WNDCLASSW {
                 hInstance: GetModuleHandleW(null()),
@@ -2569,16 +2596,24 @@ fn isolated_desktop() {
             let still_running =
                 WaitForSingleObject(tray_app.0.hProcess, 150) != WAIT_OBJECT_0;
             if still_running && IsWindow(tray_host) != 0 {
-                // 方案 A1：零反拉，藏托盘期间被关闭的子窗保持 WS_VISIBLE == 0，恢复宿主时再由 activate() SW_SHOW。
-                assert_eq!(GetWindowLongW(second, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+                // 新行为：微信自身隐藏兜底只把宿主收至 Focus 托盘，保持嵌入不 detach；恢复宿主后微信重新可见。
+                let pane = GetParent(second);
+                assert!(!pane.is_null());
+                wait_for("host hidden to tray keeping child embedded", || {
+                    IsWindowVisible(tray_host) == 0
+                        && GetParent(second) == pane
+                        && list_count(tray_host) == 1
+                });
+                thread::sleep(Duration::from_millis(GetDoubleClickTime() as u64 + 150));
                 send(tray_host, WM_APP + 1, 1, WM_LBUTTONUP as _);
-                wait_for("tray restores host and child", || {
+                wait_for("tray restores host and embedded child", || {
                     IsWindowVisible(tray_host) != 0
-                        && (GetWindowLongW(second, GWL_STYLE) as u32 & WS_VISIBLE) != 0
+                        && GetParent(second) == pane
                         && IsWindowVisible(second) != 0
+                        && GetWindowLongW(second, GWL_STYLE) as u32 & WS_VISIBLE != 0
                 });
                 send(tray_host, WM_COMMAND, 202, 0);
-                println!("PASS: child close hides host to tray without bounce, restores child and exits");
+                println!("PASS: child self-hide hides host to tray keeping embed, host reopen restores visible child");
             } else {
                 println!("No tray on this desktop: verified child close -> host exit fallback");
             }
@@ -2587,6 +2622,7 @@ fn isolated_desktop() {
                 WAIT_OBJECT_0
             );
             assert!(GetParent(second).is_null());
+            // 无论托盘隐藏后退出还是无托盘回退退出，释放时都正常 detach 并按原可见态恢复，不进入内部隐藏锁态。
             assert_ne!(GetWindowLongW(second, GWL_STYLE) as u32 & WS_VISIBLE, 0);
             PostMessageW(second, WM_CLOSE, 0, 0);
             println!(
@@ -6578,44 +6614,52 @@ fn wechat_dual_parked_pop_out_preserves_and_reveals_state() {
     });
 }
 
+unsafe fn spawn_mock_tray(desk: HDESK) -> (HWND, thread::JoinHandle<()>) {
+    let desk_raw = desk as usize;
+    let (tx, rx) = std::sync::mpsc::channel::<usize>();
+    let tray_thread = thread::spawn(move || {
+        assert_ne!(SetThreadDesktop(desk_raw as HDESK), 0);
+        let inst = GetModuleHandleW(null());
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(mock_shell_tray_proc),
+            hInstance: inst,
+            lpszClassName: w!("Shell_TrayWnd"),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            0,
+            w!("Shell_TrayWnd"),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            inst,
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        let _ = tx.send(hwnd as usize);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+    (rx.recv().unwrap() as HWND, tray_thread)
+}
+
+unsafe fn find_overlay(pane: HWND) -> HWND {
+    FindWindowExW(pane, null_mut(), w!("FocusWindow.CloseOverlay"), null())
+}
+
 #[test]
-fn child_close_hide_to_tray_state_machine_and_recovery() {
-    test_desktop("a1-close-state", |exe, mock, label| unsafe {
-        let desk = GetThreadDesktop(GetCurrentThreadId()) as usize;
-        let (tx, rx) = std::sync::mpsc::channel::<usize>();
-        let tray_thread = thread::spawn(move || {
-            assert_ne!(SetThreadDesktop(desk as HDESK), 0);
-            let inst = GetModuleHandleW(null());
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(mock_shell_tray_proc),
-                hInstance: inst,
-                lpszClassName: w!("Shell_TrayWnd"),
-                ..Default::default()
-            };
-            RegisterClassW(&wc);
-            let hwnd = CreateWindowExW(
-                0,
-                w!("Shell_TrayWnd"),
-                null(),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                null_mut(),
-                null_mut(),
-                inst,
-                null(),
-            );
-            assert!(!hwnd.is_null());
-            let _ = tx.send(hwnd as usize);
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        });
-        let tray_wnd = rx.recv().unwrap() as HWND;
+fn wechat_close_overlay_hides_host_to_tray_keeps_embedded() {
+    test_desktop("wx-close-overlay", |exe, mock, label| unsafe {
+        let (tray_wnd, tray_thread) = spawn_mock_tray(GetThreadDesktop(GetCurrentThreadId()));
 
         let wx1_proc = spawn(mock, "--exact mock_window", label);
         let wx2_proc = spawn(mock, "--exact mock_window", label);
@@ -6626,6 +6670,10 @@ fn child_close_hide_to_tray_state_machine_and_recovery() {
         send(wx1, MOCK_TRAY_HIDE_MODE, 1, 0);
         send(wx2, MOCK_TRAY_HIDE_MODE, 1, 0);
 
+        let is_parked = |host: HWND, w: HWND| -> bool {
+            let root = GetAncestor(w, GA_ROOT);
+            !root.is_null() && root != host && !GetParent(w).is_null()
+        };
         let app = spawn(exe, "", label);
         let host = find(&app, w!("FocusWindow.Host"));
         wait_for("host attaches both HW wechat windows", || {
@@ -6637,128 +6685,120 @@ fn child_close_hide_to_tray_state_machine_and_recovery() {
         let idx1 = (0..2)
             .find(|&i| send(host, QUERY_STATE, 7, i as isize) == wx1 as usize)
             .unwrap();
-        send(host, WM_APP + 4, idx1, 0);
-        wait_for("wx1 selected and live", || {
-            active_idx(host) == idx1 as isize
-                && in_host(host, wx1)
-                && GetAncestor(wx1, GA_ROOT) == host
-        });
-        // 等待 attach 300ms 保护窗结束，确保 MOCK_HIDE 真实走 ControlAction::Close。
-        thread::sleep(Duration::from_millis(360));
-        send(wx1, MOCK_VIS_STATS, 3, 0);
+        let idx2 = 1 - idx1;
+        let orig_pane = GetParent(wx1);
+        assert!(!orig_pane.is_null());
 
-        // 1) 点子窗自带 × 藏入自身托盘：零 SW_SHOWNOACTIVATE 反拉、0~150ms 不迁离屏、1.2s 内无乒乓且标题监听存活。
-        let hide_at = Instant::now();
-        PostMessageW(wx1, MOCK_HIDE, 0, 0);
-        wait_for("child close hides host to tray", || {
-            IsWindowVisible(host) == 0 && WaitForSingleObject(app.0.hProcess, 0) == WAIT_TIMEOUT
+        // 覆盖窗贴在 pane 客户区右上角 44×40 DIP（微信 4.2.x 实测 × 几何），Z 序在微信之上。
+        let mut overlay = null_mut();
+        wait_for("wx1 close overlay shown", || {
+            overlay = find_overlay(orig_pane);
+            !overlay.is_null() && IsWindowVisible(overlay) != 0
         });
-        assert_eq!(GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+        let dpi = GetDpiForWindow(orig_pane).max(96) as i32;
+        let bw = (44 * dpi + 48) / 96;
+        let bh = (40 * dpi + 48) / 96;
+        let pane_rect = rect(orig_pane);
+        let ov = rect(overlay);
+        assert_eq!(ov.right, pane_rect.right, "overlay right edge must hug pane right");
+        assert_eq!(ov.top, pane_rect.top, "overlay top edge must hug pane top");
+        assert_eq!(ov.right - ov.left, bw, "overlay width must match WeChat close button");
+        assert_eq!(ov.bottom - ov.top, bh, "overlay height must match WeChat close button");
         assert_eq!(
-            GetAncestor(wx1, GA_ROOT),
-            host,
-            "hidden_by_close child must not be parked immediately"
+            GetWindow(orig_pane, GW_CHILD),
+            overlay,
+            "overlay must stay topmost above WeChat"
         );
-        SetWindowTextW(wx1, w!("微信 (3)"));
-        let mut saw_unread = false;
-        while hide_at.elapsed() < Duration::from_millis(1200) {
-            assert_eq!(
-                GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE,
-                0,
-                "wx1 must stay hidden without reverse SW_SHOWNOACTIVATE"
-            );
-            assert_eq!(
-                GetAncestor(wx1, GA_ROOT),
-                host,
-                "hidden_by_close wx1 must not be force-parked during 1.2s watch"
-            );
-            assert_eq!(send(wx1, MOCK_VIS_STATS, 2, 0), 0, "zero SWP_NOACTIVATE show");
-            assert_eq!(send(wx1, MOCK_VIS_STATS, 1, 0), 0, "zero unexpected show");
-            assert_eq!(send(wx1, MOCK_VIS_STATS, 0, 0), 1, "single hide without ping-pong");
-            if (send(host, WM_APP + 7, 0, 0) >> 8) == 3 {
-                saw_unread = true;
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-        assert!(saw_unread, "title unread tracking must stay alive while hidden_by_close");
 
-        let size_aligned = |w: HWND| {
-            let pane = GetParent(w);
-            if pane.is_null() {
-                return false;
-            }
-            let (mut pr, mut cr) = (RECT::default(), RECT::default());
-            GetWindowRect(pane, &mut pr) != 0
-                && GetClientRect(w, &mut cr) != 0
-                && cr.right == pr.right - pr.left
-                && cr.bottom == pr.bottom - pr.top
+        // 非覆盖区域仍命中微信窗口，覆盖窗不拦截其他输入。
+        let mut pane_client = RECT::default();
+        GetClientRect(orig_pane, &mut pane_client);
+        let mid = POINT {
+            x: pane_client.right / 2,
+            y: pane_client.bottom / 2,
         };
+        let hit = ChildWindowFromPointEx(orig_pane, mid, CWP_SKIPINVISIBLE);
+        assert_eq!(hit, wx1, "overlay must not intercept non-close area");
 
-        // 2) 隐藏期间改宿主尺寸，再从 Focus Window 托盘主动恢复：SW_SHOW 显露并重贴合尺寸。
-        let hr = rect(host);
-        SetWindowPos(
-            host,
-            null_mut(),
-            hr.left,
-            hr.top,
-            (hr.right - hr.left) + 96,
-            (hr.bottom - hr.top) + 64,
-            SWP_NOZORDER | SWP_NOACTIVATE,
+        // 1) 点覆盖窗（微信 × 位置）：宿主整体收至 Focus 托盘，wx1 保持嵌入未 detach、未进入微信内部隐藏锁态。
+        let click_lp = (((bh / 2) as usize) << 16) | ((bw / 2) as usize);
+        PostMessageW(overlay, WM_LBUTTONDOWN, 1usize, click_lp as isize);
+        PostMessageW(overlay, WM_LBUTTONUP, 0, click_lp as isize);
+        wait_for("overlay click hides host to tray keeping wx1 embedded", || {
+            IsWindowVisible(host) == 0
+                && WaitForSingleObject(app.0.hProcess, 0) == WAIT_TIMEOUT
+                && GetParent(wx1) == orig_pane
+                && IsWindow(orig_pane) != 0
+                && list_count(host) == 2
+                && GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE != 0
+        });
+        // 过 PARK_TIMER 停靠后复核：仍不 detach、不隐藏微信、不销毁 pane。
+        thread::sleep(Duration::from_millis(420));
+        assert_eq!(GetParent(wx1), orig_pane);
+        assert_ne!(IsWindow(orig_pane), 0);
+        assert_eq!(list_count(host), 2);
+        assert_ne!(
+            GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE,
+            0,
+            "wx1 must keep WS_VISIBLE (never locked hidden inside WeChat)"
         );
+        assert!(is_parked(host, wx2), "sibling wx2 should remain embedded and parked");
+
+        // 2) 从 Focus 托盘恢复宿主：wx1 正常显示、覆盖窗归位、普通点击仍送达微信。
         send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
-        wait_for("tray show restores wx1 and refits container", || {
+        wait_for("tray reopen shows embedded wx1 and overlay", || {
             IsWindowVisible(host) != 0
-                && (GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE) != 0
+                && in_host(host, wx1)
                 && IsWindowVisible(wx1) != 0
-                && GetAncestor(wx1, GA_ROOT) == host
-                && size_aligned(wx1)
+                && IsWindowEnabled(wx1) != 0
+                && IsWindowVisible(overlay) != 0
+                && GetParent(wx1) == orig_pane
+                && list_count(host) == 2
         });
-        // 注：Win32 对 WS_CHILD 调 ShowWindow(SW_SHOW) 内部也会附带 SWP_NOACTIVATE，
-        // 阶段 1 已证明隐藏期间零显示/零反拉；此处断言主动恢复仅显示一次且无乒乓。
-        assert_eq!(send(wx1, MOCK_VIS_STATS, 1, 0), 1);
-        assert_eq!(send(wx1, MOCK_VIS_STATS, 0, 0), 1);
+        let pane_rect2 = rect(orig_pane);
+        let ov2 = rect(overlay);
+        assert_eq!(ov2.right, pane_rect2.right);
+        assert_eq!(ov2.top, pane_rect2.top);
+        send(wx1, MOCK_SESSIONS, 1, 0);
+        let list_lp = (100usize << 16) | 100usize;
+        PostMessageW(wx1, WM_LBUTTONDOWN, 1usize, list_lp as isize);
+        PostMessageW(wx1, WM_LBUTTONUP, 0, list_lp as isize);
+        wait_for("restored wx1 receives normal clicks", || {
+            send(wx1, MOCK_LAST_SESSION, 0, 0) == 101
+        });
 
-        // 3) 再次点自带 × 隐藏，超过 400ms 后模拟原生托盘恢复（MOCK_TRAY_RESUME）。
-        thread::sleep(Duration::from_millis(300));
-        send(wx1, MOCK_VIS_STATS, 3, 0);
-        PostMessageW(wx1, MOCK_HIDE, 0, 0);
-        wait_for("second child close hides host", || {
-            IsWindowVisible(host) == 0
-                && (GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE) == 0
+        // 3) 切号：覆盖窗只跟随活跃微信账号显隐。
+        send(host, WM_APP + 4, idx2, 0);
+        wait_for("wx2 active and wx1 overlay hidden", || {
+            in_host(host, wx2) && IsWindowVisible(overlay) == 0
         });
-        thread::sleep(Duration::from_millis(480));
-        send(wx1, MOCK_TRAY_RESUME, 0, 0);
-        wait_for("native tray resume wakes host and refits wx1", || {
-            IsWindowVisible(host) != 0
-                && (GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE) != 0
-                && IsWindowVisible(wx1) != 0
-                && size_aligned(wx1)
+        send(host, WM_APP + 4, idx1, 0);
+        wait_for("wx1 active again and overlay visible", || {
+            in_host(host, wx1) && IsWindowVisible(overlay) != 0
         });
-        // 隐藏祖先下调 ShowWindow(SW_SHOW) 时 Win32 仅置位 WS_VISIBLE 而不必发 SWP_SHOWWINDOW，故此处验证 <= 1 且无乒乓。
-        assert!(send(wx1, MOCK_VIS_STATS, 1, 0) <= 1);
-        assert_eq!(send(wx1, MOCK_VIS_STATS, 0, 0), 1);
 
-        // 4) 400ms 守卫期内原生托盘恢复也必须立即复位可见态，后续从 Focus Window 托盘打开不再空白。
-        thread::sleep(Duration::from_millis(300));
-        send(wx1, MOCK_VIS_STATS, 3, 0);
+        // 4) 兜底：微信自身清 WS_VISIBLE 隐藏时，仍收宿主到托盘而非 detach；恢复宿主后微信重新可见。
+        thread::sleep(Duration::from_millis(360));
         PostMessageW(wx1, MOCK_HIDE, 0, 0);
-        wait_for("third child close hides host", || {
+        wait_for("self-hidden wx1 hides host without detaching", || {
             IsWindowVisible(host) == 0
-                && (GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE) == 0
+                && WaitForSingleObject(app.0.hProcess, 0) == WAIT_TIMEOUT
+                && GetParent(wx1) == orig_pane
+                && IsWindow(orig_pane) != 0
+                && list_count(host) == 2
         });
-        send(wx1, MOCK_TRAY_RESUME, 0, 0);
-        thread::sleep(Duration::from_millis(500));
+        // 避开托盘点击防抖窗，确保此次点击不被当作双击余振忽略。
+        thread::sleep(Duration::from_millis(GetDoubleClickTime() as u64 + 150));
         send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
-        wait_for("host restore after in-guard native resume shows wx1", || {
+        wait_for("tray reopen restores self-hidden wx1", || {
             IsWindowVisible(host) != 0
-                && (GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE) != 0
+                && in_host(host, wx1)
                 && IsWindowVisible(wx1) != 0
-                && size_aligned(wx1)
+                && GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE != 0
+                && IsWindowVisible(overlay) != 0
         });
-        assert!(send(wx1, MOCK_VIS_STATS, 1, 0) <= 1);
-        assert_eq!(send(wx1, MOCK_VIS_STATS, 0, 0), 1);
 
-        // 5) 直接 WM_CLOSE 藏宿主：0~120ms 内不 0ms RESIZE->park，过 220ms PARK_TIMER 后再安全离屏停靠。
+        // 5) 保留 C 验证：直接 WM_CLOSE 藏宿主，0~120ms 不 0ms park，过 220ms PARK_TIMER 后离屏停靠。
         let close_at = Instant::now();
         send(host, WM_CLOSE, 0, 0);
         assert_eq!(IsWindowVisible(host), 0);
@@ -6770,8 +6810,13 @@ fn child_close_hide_to_tray_state_machine_and_recovery() {
             );
             thread::sleep(Duration::from_millis(20));
         }
-        wait_for("non-closed HW wx1 parks after PARK_TIMER", || {
+        wait_for("embedded wx1 parks after PARK_TIMER", || {
             GetAncestor(wx1, GA_ROOT) != host
+        });
+        thread::sleep(Duration::from_millis(GetDoubleClickTime() as u64 + 150));
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("tray reopen after park", || {
+            IsWindowVisible(host) != 0 && in_host(host, wx1)
         });
 
         send(host, WM_COMMAND, 202, 0);
@@ -6781,6 +6826,142 @@ fn child_close_hide_to_tray_state_machine_and_recovery() {
         drop(wx1_proc);
         drop(wx2_proc);
         let _ = fs::remove_file(exe.with_extension("json"));
-        println!("PASS: A1 zero SW_SHOWNOACTIVATE bounce, deferred WM_CLOSE park, unread liveness, and tray/native recovery");
+        println!("PASS: WeChat close overlay hides whole host to tray, keeps wx embedded, restores interactive, follows switching, self-hide fallback, deferred park kept");
+    });
+}
+
+#[test]
+fn wechat_close_overlay_print_block_keeps_siblings_unblocked() {
+    test_desktop("wx-close-print-block", |exe, mock, label| unsafe {
+        let (tray_wnd, tray_thread) = spawn_mock_tray(GetThreadDesktop(GetCurrentThreadId()));
+
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+        send(wx1, MOCK_SUB_RENDER, 1, 0);
+        send(wx2, MOCK_SUB_RENDER, 3, 0);
+        send(wx1, MOCK_TRAY_HIDE_MODE, 1, 0);
+        send(wx2, MOCK_TRAY_HIDE_MODE, 1, 0);
+
+        let ev_name = utf(&format!("Local\\FocusWindowPrintHold_{:x}", wx1 as usize));
+        let hold_ev = CreateEventW(null(), 1, 0, ev_name.as_ptr());
+        assert!(!hold_ev.is_null());
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("host attaches both wechat windows", || {
+            IsWindowVisible(host) != 0
+                && list_count(host) == 2
+                && GetAncestor(wx1, GA_ROOT) == host
+                && GetAncestor(wx2, GA_ROOT) != host
+        });
+        let idx1 = (0..2)
+            .find(|&i| send(host, QUERY_STATE, 7, i as isize) == wx1 as usize)
+            .unwrap();
+        let idx2 = 1 - idx1;
+        send(host, WM_APP + 4, idx1, 0);
+        wait_for("wx1 selected and live", || {
+            active_idx(host) == idx1 as isize && in_host(host, wx1)
+        });
+        let orig_pane = GetParent(wx1);
+        assert!(!orig_pane.is_null());
+        let mut overlay = null_mut();
+        wait_for("wx1 overlay ready", || {
+            overlay = find_overlay(orig_pane);
+            !overlay.is_null() && IsWindowVisible(overlay) != 0
+        });
+
+        // 等 attach 300ms 保护窗结束并清空待绘区，令 wx1 在下一次 PrintWindow 内部隐藏并阻塞。
+        thread::sleep(Duration::from_millis(360));
+        UpdateWindow(wx1);
+        send(wx1, MOCK_BLOCK_PRINT, 1, 0);
+        thread::sleep(Duration::from_millis(180));
+
+        // 1) 阻塞期间点覆盖窗：宿主收托盘不卡死、不 detach、pane 保留。
+        let click_at = Instant::now();
+        let ov = rect(overlay);
+        let click_lp = ((((ov.bottom - ov.top) / 2) as usize) << 16)
+            | (((ov.right - ov.left) / 2) as usize);
+        PostMessageW(overlay, WM_LBUTTONDOWN, 1usize, click_lp as isize);
+        PostMessageW(overlay, WM_LBUTTONUP, 0, click_lp as isize);
+        wait_for("print-blocked overlay click hides host without detaching", || {
+            IsWindowVisible(host) == 0
+                && WaitForSingleObject(app.0.hProcess, 0) == WAIT_TIMEOUT
+                && GetParent(wx1) == orig_pane
+                && IsWindow(orig_pane) != 0
+                && list_count(host) == 2
+        });
+        assert!(
+            click_at.elapsed() < Duration::from_millis(2000),
+            "hide to tray must not block on PrintWindow, took {:?}",
+            click_at.elapsed()
+        );
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(GetParent(wx1), orig_pane);
+        assert_ne!(IsWindow(orig_pane), 0);
+        assert_eq!(list_count(host), 2);
+
+        // 2) 阻塞期间重开宿主并切到兄弟 wx2：不被阻塞窗口拖死，wx2 正常显示且可弹出。
+        let reopen_at = Instant::now();
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("tray reopen shows host while wx1 print blocked", || {
+            IsWindowVisible(host) != 0
+        });
+        send(host, WM_APP + 4, idx2, 0);
+        wait_for("switch to sibling wx2 while wx1 print blocked", || {
+            in_host(host, wx2) && active_idx(host) == idx2 as isize
+        });
+        let pop_at = Instant::now();
+        PostMessageW(host, WM_COMMAND, 108, 0);
+        wait_for("sibling wx2 pops out despite wx1 print block", || {
+            GetParent(wx2).is_null() && IsWindowVisible(wx2) != 0
+        });
+        assert!(
+            reopen_at.elapsed() < Duration::from_millis(3000),
+            "reopen/switch must not block on PrintWindow, took {:?}",
+            reopen_at.elapsed()
+        );
+        assert!(
+            pop_at.elapsed() < Duration::from_millis(2000),
+            "pop sibling must not block on PrintWindow, took {:?}",
+            pop_at.elapsed()
+        );
+        let _ = send(host, QUERY_STATE, 0, 0);
+        assert!(
+            pop_at.elapsed() < Duration::from_millis(2500),
+            "host thread must stay responsive while wx1 PrintWindow is blocked"
+        );
+
+        // 3) 释放 PrintWindow 后切回 wx1：仍嵌入，恢复可见可交互。
+        SetEvent(hold_ev);
+        let re_idx1 = (0..list_count(host))
+            .find(|&i| send(host, QUERY_STATE, 7, i as isize) == wx1 as usize)
+            .unwrap();
+        send(host, WM_APP + 4, re_idx1, 0);
+        wait_for("wx1 visible and interactive after print released", || {
+            in_host(host, wx1)
+                && IsWindowVisible(wx1) != 0
+                && GetWindowLongW(wx1, GWL_STYLE) as u32 & WS_VISIBLE != 0
+                && GetParent(wx1) == orig_pane
+                && IsWindowVisible(overlay) != 0
+        });
+        send(wx1, MOCK_SESSIONS, 1, 0);
+        let list_lp = (100usize << 16) | 100usize;
+        PostMessageW(wx1, WM_LBUTTONDOWN, 1usize, list_lp as isize);
+        PostMessageW(wx1, WM_LBUTTONUP, 0, list_lp as isize);
+        wait_for("wx1 click works after print released", || {
+            send(wx1, MOCK_LAST_SESSION, 0, 0) == 101
+        });
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        CloseHandle(hold_ev);
+        PostMessageW(tray_wnd, WM_CLOSE, 0, 0);
+        tray_thread.join().unwrap();
+        drop(wx1_proc);
+        drop(wx2_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: print-blocked WeChat close keeps overlay usable, host hides/restores without blocking, sibling switches/pops, wx1 recovers interactive");
     });
 }
