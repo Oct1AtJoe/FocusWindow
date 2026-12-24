@@ -1,17 +1,16 @@
 <div align="center">
 
-<img src="src/assets/focus-window.png" width="96" height="96" alt="Focus Window Logo" />
+<img src="assets/focus-window.png" width="96" height="96" alt="Focus Window Logo" />
 
 # Focus Window
 
-Windows 11 x64 原生微信 & QQ 多账号窗口管理器 · Orbit 灵动悬浮布局 · Rust / Win32 / Direct2D 单 EXE 零依赖
+Windows 11 x64 原生微信 & QQ 多账号窗口管理器 · Orbit 灵动悬浮布局 · 单 EXE 零依赖
 
 <p>
   <a href="https://github.com/Oct1AtJoe/FocusWindow/releases/latest"><img src="https://img.shields.io/github/v/release/Oct1AtJoe/FocusWindow?style=flat-square&label=Release&color=2563eb" alt="Latest Release" /></a>
   <a href="https://github.com/Oct1AtJoe/FocusWindow/releases"><img src="https://img.shields.io/github/downloads/Oct1AtJoe/FocusWindow/total?style=flat-square&label=Downloads&color=059669" alt="Total Downloads" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square" alt="Platform: Windows 11 x64" />
-  <img src="https://img.shields.io/badge/Tech-Rust%20%C2%B7%20Win32%20%2F%20Direct2D-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Tech: Rust · Win32 / Direct2D" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748b?style=flat-square" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/License-Proprietary%20(v1.3.1%2B)-64748b?style=flat-square" alt="License: Proprietary (v1.3.1+)" />
 </p>
 
 <p>
@@ -25,6 +24,12 @@ Windows 11 x64 原生微信 & QQ 多账号窗口管理器 · Orbit 灵动悬浮�
 </div>
 
 ---
+
+## 源码与许可状态
+
+- **自 v1.3.1 起改为闭源发布**：本仓库现在仅用于发布编译好的可执行文件、更新日志与 Issue 反馈，源代码不再公开。
+- **历史版本**：v1.3.0 及以前公开的提交与标签保留在本仓库历史中，按 MIT License 授权（许可文本见 [LICENSE](LICENSE)）。
+- **当前版本**：v1.3.1 及以后的版本与源代码保留所有权利（All rights reserved），未经作者书面许可不得复制、分发、修改或用于商业用途。
 
 ## 界面预览
 
@@ -43,15 +48,15 @@ Windows 11 x64 原生微信 & QQ 多账号窗口管理器 · Orbit 灵动悬浮�
 | 界面与窗口管理 | 消息提醒、更新与便携架构 |
 | :--- | :--- |
 | **Orbit 灵动悬浮与无标题栏沉浸承载**<br />左侧悬浮栏默认收起 88 DIP、展开 216 DIP；微信与 QQ 主窗口自顶部（`y = 0`）铺满右侧承载区，无重复标题栏。直接拖拽已接入窗口顶部标题栏即可整体移动主窗口；空态或未接入时，宿主右上角提供标准最小化 / 最大化 / 关闭按钮。 | **多账号未读路由与托盘浮层 / 任务栏提醒**<br />悬停管理器托盘图标弹出自绘未读浮层（逐账号展示头像/首字、平台标与未读数或「新消息」，支持单击/双击直达对应账号未读会话）；托盘右键同步按账号拆分未读项，点击图标按有效未读数降序路由；支持 <kbd>Alt</kbd>+<kbd>U</kbd> 只看未读、<kbd>Alt</kbd>+<kbd>↓</kbd> 跳过免打扰直达未读会话；任务栏仅叠加总未读数字（超过 9 显示 `9+`）。 |
-| **启动默认自动接入与灵活窗口管理**<br />默认开启「启动时自动接入候选窗口」，打开或开机自启时一次性接入已有微信和 QQ 主窗口；运行中新开或手动弹出的窗口保持独立不自动吸回，可在「设置」一键关闭。支持拖拽排序、右键账号菜单及「窗口管理」（查看 PID、逐个弹出 / 接入 / 重试 / 定位与批量接入）。 | **原生 WinHTTP 静默检查与零脚本原地自更新**<br />启动延迟 30 秒及每 6 小时静默检查 GitHub Releases（发布页重定向优先防 API 限流）；内置流式下载（可取消），严格校验文件大小、SHA-256 摘要与 PE64（`x64`）文件头；纯原生 `MoveFileExW` + `CreateProcessW` 零脚本原地替换重启，并按 `(hwnd, pid, start_time)` 三元组精准恢复窗口。 |
+| **启动默认不自动吸窗与空态一键接入**<br />默认关闭「启动时自动接入候选窗口」，左侧边栏只显示已接入窗口、零占位；当未接入任何窗口且后台发现独立微信 / QQ 窗口时，右侧主区直接提供 **「一键接入 (N)」** 与 **「添加账号」** 单选接入，也可在「设置」中开启启动自动接入。支持拖拽排序、右键账号菜单（弹出后立即从侧栏移除）及「窗口管理」（查看 PID、逐个弹出 / 接入 / 重试 / 定位与批量接入）。 | **原生 WinHTTP 静默检查与零脚本原地自更新**<br />启动延迟 30 秒及每 6 小时静默检查 GitHub Releases（发布页重定向优先防 API 限流）；内置流式下载（可取消），严格校验文件大小、SHA-256 摘要与 PE64（`x64`）文件头；纯原生 `MoveFileExW` + `CreateProcessW` 零脚本原地替换重启，并按 `(hwnd, pid, start_time)` 三元组精准恢复窗口。 |
 | **三选一侧栏标识与跨重登记忆**<br />支持三种侧栏标识：账号头像（UIA 仅内存读取左上角自身头像小区域）、备注首字（6 色色盘，无备注时复用空闲最小正整数编号）及本地头像，支持显式恢复默认编号。新备注按 16 个 UTF-16 单元校验，旧配置长备注原值保留；借助稳定账号键，重登同一账号自动沿用偏好。 | **单 EXE 绿色便携与安全退出**<br />基于 Rust、Win32、Direct2D 与 DirectWrite 构建，静态 CRT 编译，零 .NET 与 WebView 运行时依赖。拷贝至任意可写目录即开即用，配置保存在同目录 `FocusWindow.json`；退出时完整恢复所有独立窗口，托盘不可用时保持可见或安全释放。 |
 
 ## 快速上手
 
 1. **前置准备（单实例运行）**：先从其他窗口管理器弹出需要接入的微信或 QQ 窗口；切换 Focus Window 版本时请先从托盘或设置中退出旧版，同一时间仅运行一个实例。
 2. **下载并运行**：前往 [GitHub Releases](https://github.com/Oct1AtJoe/FocusWindow/releases/latest) 下载 `FocusWindow.exe`，放入任意可写目录直接启动，并登录你的微信或 QQ 账号。
-3. **自动接入与「添加账号」**：程序默认开启「启动时自动接入候选窗口」，启动时会自动收纳当前已打开的微信和 QQ 主窗口；运行中新开或弹出的窗口仅列出并保持独立，可双击接入、在右侧操作「接入窗口 / 重新接入」「全部接入 (N)」「定位独立窗口」，或通过侧栏 **「添加账号」** 勾选接入 / 直接启动客户端（未检测到安装路径时可手动指定主程序；能否多开由客户端自身决定）。
-4. **收起至托盘、悬停未读浮层与精准恢复**：点击右上角关闭按钮可将管理器收至系统托盘。有未读时悬停托盘图标会弹出自绘未读浮层，按有效未读数降序分开展示各账号未读数（未知条数显示「新消息」，超过 99 显示 `99+`），单击或双击任意账号直接切换并定位其未读会话；托盘右键同样清晰区分 **「恢复窗口」**（保留当前账号与会话）与按账号列出的 **「未读消息」** 快捷项，也可切换主题或 **「退出并恢复所有窗口」**。
+3. **空态一键接入与「添加账号」单选接入**：程序默认不自动吸窗，左侧边栏仅显示已接入窗口（零占位）。当尚未接入任何窗口且后台发现已打开的微信或 QQ 主窗口时，右侧空态会直接显示 **「一键接入 (N)」**（一键收纳全部）与 **「添加账号」**（弹窗支持滚轮滚动，可单独挑选要接入的窗口、重试接入失败项，或直接启动客户端；未检测到安装路径时可手动指定主程序，能否多开由客户端自身决定）。如需启动时自动收纳，可在「设置」中开启「启动时自动接入候选窗口」。
+4. **弹出即移除、收起至托盘与悬停未读浮层**：已接入账号弹出后会恢复独立窗口并立即从左侧边栏移除（不留灰态占位；全部弹出后回到右侧空态）。点击右上角关闭按钮可将管理器收至系统托盘。有未读时悬停托盘图标会弹出自绘未读浮层，按有效未读数降序分开展示各账号未读数（未知条数显示「新消息」，超过 99 显示 `99+`），单击或双击任意账号直接切换并定位其未读会话；托盘右键同样清晰区分 **「恢复窗口」**（保留当前账号与会话）与按账号列出的 **「未读消息」** 快捷项，也可切换主题或 **「退出并恢复所有窗口」**。
 5. **自定义备注与侧栏标识**：已接入账号支持拖拽排序与右键菜单（切换、修改备注与标识、移到首位、弹出窗口）。按 <kbd>F2</kbd> 或右键打开 **「修改备注与标识」**，可在 **使用头像 / 备注首字（6 色色盘）/ 本地头像** 间三选一，并可随时恢复默认编号。
 
 ## 隐私与安全边界
@@ -89,7 +94,7 @@ Windows 11 x64 原生微信 & QQ 多账号窗口管理器 · Orbit 灵动悬浮�
 - **托盘与安全退出**：点击右上角关闭按钮将管理器收至托盘。托盘图标启用 `NOTIFYICON_VERSION_4`，有未读时悬停弹出自绘未读浮层（支持移入光标保活、单击/双击直达对应账号未读会话、按 `Esc` 或离开自动关闭，无未读或浮层不可用时退回原生多账号汇总 Tooltip）；托盘右键菜单提供「恢复窗口」、按账号拆分的「未读消息」快捷项、主题切换及「退出并恢复所有窗口」。若系统托盘不可用，程序会保持窗口可见或安全退出以恢复全部子窗口；请勿强制结束进程，否则无法保证子窗口完整恢复。
 - **设置弹窗**：支持切换跟随系统 / 浅色 / 深色主题（微信与 QQ 各自保留自身主题），控制侧栏收展，打开「窗口管理」（查看 PID、逐个弹出 / 接入 / 重试 / 定位或批量确认接入）与「快捷键」面板，管理版本更新，以及带二次确认的退出应用。
 - **开机自启**：默认关闭。启用时写入当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\FocusWindow`（附带 `--startup` 参数）。移动或删除 `FocusWindow.exe` 前，请先关闭开机自启。
-- **启动自动接入（`auto_attach_authorized`）**：默认开启（旧版配置未显式关闭时同样开启）。在手动打开程序或开机自启时一次性接入当前已有的微信与 QQ 窗口；运行中再新开或手动弹出的窗口保持独立不自动吸回，原地自更新重启时仅精确恢复更新前已接入窗口，也可在「设置」弹窗随时一键关闭。
+- **启动自动接入（`auto_attach_authorized`）**：默认关闭（缺省或旧版未配置该项时均关闭；仅在「设置」中显式开启为 `true` 时生效）。开启后在手动打开程序或开机自启时一次性接入当前已有的微信与 QQ 窗口；运行中再新开或手动弹出的窗口保持独立不自动吸回，原地自更新重启时仍按 `(hwnd, pid, start_time)` 三元组精准恢复更新前已接入窗口，不受该开关关闭影响。
 - **配置文件（`FocusWindow.json`）**：保存在 EXE 同目录，持久化主题、侧栏收展、窗口位置与尺寸、账号顺序、手动备注、本地头像与标识色偏好（向下兼容旧版配置）。新备注按 16 个 UTF-16 单元校验，旧配置中的长备注原值保留、不静默截断；未设备注时默认编号自动复用空闲最小正整数。借助 UIA 读取左上角头像按钮公开昵称生成的跨平台隔离稳定账号键，重登同一账号可自动沿用偏好，无法识别时仅临时绑定。
 
 </details>
@@ -115,27 +120,16 @@ Windows 11 x64 原生微信 & QQ 多账号窗口管理器 · Orbit 灵动悬浮�
 
 </details>
 
-<details>
-<summary><strong>从源码编译与隔离桌面测试</strong></summary>
+## 反馈与安全
 
-需要 Rust stable 的 `x86_64-pc-windows-msvc` 工具链、MSVC C++ 生成工具和 Windows SDK（`rc.exe`）。在项目根目录执行：
-
-```powershell
-cargo build --release --locked
-cargo test --release --locked -- --nocapture
-New-Item -ItemType Directory -Force -Path dist | Out-Null
-Copy-Item -LiteralPath target\release\FocusWindow.exe -Destination dist\FocusWindow.exe
-```
-
-测试需要交互式 Windows 会话，全部窗口回归均在独立隔离桌面使用模拟微信 / QQ 客户端运行（覆盖双微信 + 单 QQ 混合接入、无标题栏布局、八向缩放、悬浮栏与键盘交互、432 / 400 DIP 弹窗并发安全、未读筛选与跨账号遍历、断屏工作区恢复与退出释放），不接管真实私人账号。可通过设置环境变量 `MOW_TEST_FRAMES=<dir>` 导出运行期真实窗口与弹层截图。
-
-</details>
+- **问题反馈**：请通过 [GitHub Issues](https://github.com/Oct1AtJoe/FocusWindow/issues) 提交，尽量附上 Windows 版本、微信 / QQ 版本、复现步骤与预期 / 实际表现（请勿提交聊天内容、账号等隐私信息）。
+- **下载校验**：每个 Release 页面会标注 `FocusWindow.exe` 的 SHA-256，可自行核对下载文件。
 
 ## macOS 版本
 
 当前专注 Windows 11 版本，macOS 版本暂缓适配，敬请期待。如有 macOS 使用需求，欢迎在 [GitHub Issues](https://github.com/Oct1AtJoe/FocusWindow/issues) 中反馈。
 
-## 致谢与开源协议
+## 致谢与许可
 
 - 项目开源发布与交流认可 [LINUX DO](https://linux.do) 社区。
-- 本项目基于 [MIT License](LICENSE) 开源。
+- v1.3.0 及以前版本基于 [MIT License](LICENSE) 开源；v1.3.1 及以后版本保留所有权利，详见 [LICENSE](LICENSE) 说明。
