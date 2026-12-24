@@ -703,9 +703,80 @@ pub struct Embedded {
     style: u32,
     exstyle: u32,
     last_screen_pos: Cell<Option<(i32, i32)>>,
-    // 首次接入后尚未在 SetParent 之后收到一次尺寸/重绘同步；同尺寸再接入时 pane 已与子窗对齐，
-    // fit_child 会提前返回，必须补发一次 WM_SIZE/重绘触发 Chromium(D3D) 重排，否则可能白屏。
-    post_attach_sync: Cell<bool>,
+    // 首次接入后同步状态机：同尺寸再接入时通过真实异步 1px 宽扰动再恢复，
+    // 迫使 Chromium/Electron 产生真实不同宽度的 resize 并重建跨进程 DComp/Viz 表面，避免白屏。
+    post_attach_sync: Cell<PostAttachSync>,
+}
+
+const POST_ATTACH_NUDGE_TIMEOUT_MS: u64 = 350;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostAttachSync {
+    None,
+    Pending,
+    Nudging {
+        nudge_w: i32,
+        target_w: i32,
+        target_h: i32,
+        started_at: Instant,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostAttachStep {
+    Normal,
+    StartNudge { nudge_w: i32, target_h: i32 },
+    WaitNudge,
+    RestoreTarget { target_w: i32, target_h: i32 },
+}
+
+fn step_post_attach_sync(
+    state: PostAttachSync,
+    cur_w: i32,
+    cur_h: i32,
+    target_w: i32,
+    target_h: i32,
+    now: Instant,
+) -> (PostAttachSync, PostAttachStep) {
+    match state {
+        PostAttachSync::None => (PostAttachSync::None, PostAttachStep::Normal),
+        PostAttachSync::Pending => {
+            if cur_w != target_w || cur_h != target_h {
+                (PostAttachSync::None, PostAttachStep::Normal)
+            } else {
+                let nudge_w = (target_w - 1).max(1);
+                (
+                    PostAttachSync::Nudging {
+                        nudge_w,
+                        target_w,
+                        target_h,
+                        started_at: now,
+                    },
+                    PostAttachStep::StartNudge { nudge_w, target_h },
+                )
+            }
+        }
+        PostAttachSync::Nudging {
+            nudge_w,
+            target_w: nudged_w,
+            target_h: nudged_h,
+            started_at,
+        } => {
+            if target_w != nudged_w || target_h != nudged_h {
+                (PostAttachSync::None, PostAttachStep::Normal)
+            } else if cur_w == nudge_w
+                || now.saturating_duration_since(started_at)
+                    >= Duration::from_millis(POST_ATTACH_NUDGE_TIMEOUT_MS)
+            {
+                (
+                    PostAttachSync::None,
+                    PostAttachStep::RestoreTarget { target_w, target_h },
+                )
+            } else {
+                (state, PostAttachStep::WaitNudge)
+            }
+        }
+    }
 }
 
 const GPU_MISSING_DEBOUNCE_COUNT: u8 = 3;
@@ -898,9 +969,9 @@ fn classify_qq_window(style: u32, width: i32, height: i32, dpi: i32) -> Option<Q
     (width >= 260 * dpi / 96).then_some(QqWindowMode::Classic)
 }
 
-unsafe fn classify_window(w: HWND) -> Option<WindowMatch> {
+unsafe fn classify_window_raw(w: HWND, require_visible: bool) -> Option<WindowMatch> {
     let style = GetWindowLongW(w, GWL_STYLE) as u32;
-    if IsWindowVisible(w) == 0
+    if (require_visible && IsWindowVisible(w) == 0)
         || !GetWindow(w, GW_OWNER).is_null()
         || style & WS_CHILD != 0
         || GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0
@@ -943,6 +1014,10 @@ unsafe fn classify_window(w: HWND) -> Option<WindowMatch> {
     }
 }
 
+unsafe fn classify_window(w: HWND) -> Option<WindowMatch> {
+    classify_window_raw(w, true)
+}
+
 unsafe fn window_kind(w: HWND) -> Option<Kind> {
     match classify_window(w) {
         Some(WindowMatch::Client(kind)) => Some(kind),
@@ -950,20 +1025,63 @@ unsafe fn window_kind(w: HWND) -> Option<Kind> {
     }
 }
 
-pub unsafe fn discover_qq_classic_count() -> usize {
-    unsafe extern "system" fn visit(w: HWND, data: LPARAM) -> i32 {
-        if classify_window(w) == Some(WindowMatch::QqClassic) {
-            let mut pid = 0;
-            GetWindowThreadProcessId(w, &mut pid);
-            if identity(Kind::Qq, w, pid).is_some() && window_count(Kind::Qq, w).is_some() {
-                *(data as *mut usize) += 1;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QqWindowObs {
+    pid: u32,
+    mode: QqWindowMode,
+    visible: bool,
+}
+
+fn count_qq_classic_windows(obs: &[QqWindowObs], embedded_qq_pids: &[u32]) -> usize {
+    let mut visible_classic = 0usize;
+    let mut excluded_hidden_pids = std::collections::HashSet::with_capacity(embedded_qq_pids.len());
+    for &pid in embedded_qq_pids {
+        excluded_hidden_pids.insert(pid);
+    }
+    for item in obs {
+        if item.visible {
+            match item.mode {
+                QqWindowMode::Efficiency => {
+                    excluded_hidden_pids.insert(item.pid);
+                }
+                QqWindowMode::Classic => {
+                    visible_classic += 1;
+                    excluded_hidden_pids.insert(item.pid);
+                }
             }
+        }
+    }
+    let mut hidden_classic_pids = std::collections::HashSet::new();
+    for item in obs {
+        if !item.visible
+            && item.mode == QqWindowMode::Classic
+            && !excluded_hidden_pids.contains(&item.pid)
+        {
+            hidden_classic_pids.insert(item.pid);
+        }
+    }
+    visible_classic + hidden_classic_pids.len()
+}
+
+pub unsafe fn discover_qq_classic_count(embedded_qq_pids: &[u32]) -> usize {
+    unsafe extern "system" fn visit(w: HWND, data: LPARAM) -> i32 {
+        let visible = IsWindowVisible(w) != 0;
+        let mode = match classify_window_raw(w, false) {
+            Some(WindowMatch::QqClassic) => QqWindowMode::Classic,
+            Some(WindowMatch::Client(Kind::Qq)) if visible => QqWindowMode::Efficiency,
+            _ => return 1,
+        };
+        let mut pid = 0;
+        GetWindowThreadProcessId(w, &mut pid);
+        if identity(Kind::Qq, w, pid).is_some() && window_count(Kind::Qq, w).is_some() {
+            let obs = &mut *(data as *mut Vec<QqWindowObs>);
+            obs.push(QqWindowObs { pid, mode, visible });
         }
         1
     }
-    let mut count = 0usize;
-    EnumWindows(Some(visit), &mut count as *mut usize as _);
-    count
+    let mut obs = Vec::new();
+    EnumWindows(Some(visit), &mut obs as *mut Vec<QqWindowObs> as _);
+    count_qq_classic_windows(&obs, embedded_qq_pids)
 }
 
 pub unsafe fn discover() -> Vec<Client> {
@@ -1114,19 +1232,6 @@ pub enum ControlAction {
     Maximize,
     Close,
     Refit,
-}
-
-unsafe fn post_attach_size_sync(w: HWND) {
-    let mut cr = RECT::default();
-    if GetClientRect(w, &mut cr) != 0 && cr.right > 0 && cr.bottom > 0 {
-        PostMessageW(
-            w,
-            WM_SIZE,
-            SIZE_RESTORED as usize,
-            pack_size(cr.right, cr.bottom),
-        );
-    }
-    RedrawWindow(w, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 impl Client {
@@ -1343,7 +1448,11 @@ impl Client {
             style,
             exstyle,
             last_screen_pos: Cell::new(None),
-            post_attach_sync: Cell::new(self.kind == Kind::Qq),
+            post_attach_sync: Cell::new(if self.kind == Kind::Qq {
+                PostAttachSync::Pending
+            } else {
+                PostAttachSync::None
+            }),
         };
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as _,
@@ -1961,17 +2070,6 @@ impl Client {
         if IsIconic(self.hwnd) != 0 || IsZoomed(self.hwnd) != 0 {
             ShowWindowAsync(self.hwnd, SW_RESTORE);
         }
-        let post_attach = e.post_attach_sync.replace(false);
-        if self
-            .content_rect()
-            .is_some_and(|cr| EqualRect(&cr, &pane_r) != 0)
-        {
-            if post_attach {
-                post_attach_size_sync(self.hwnd);
-            }
-            self.sync_screen_pos();
-            return true;
-        }
         let (width, height) = (pane_r.right - pane_r.left, pane_r.bottom - pane_r.top);
         let ins = nc_insets(self.hwnd);
         let pad = self.frame_padding();
@@ -1979,12 +2077,64 @@ impl Client {
             width + ins.left + ins.right + 2 * pad,
             height + ins.top + ins.bottom + pad,
         );
-        // 跨进程 SetParent 可能把子窗按容器相对坐标重排；若最终尺寸本就等于目标尺寸，异步 SetWindowPos
-        // 只平移不触发 WM_SIZE，仍需补发一次 WM_SIZE/重绘，避免 Chromium(D3D) 停留在旧表面白屏。
         let mut cur = RECT::default();
-        let size_unchanged = GetWindowRect(self.hwnd, &mut cur) != 0
-            && cur.right - cur.left == target_w
-            && cur.bottom - cur.top == target_h;
+        let (cur_w, cur_h) = if GetWindowRect(self.hwnd, &mut cur) != 0 {
+            (cur.right - cur.left, cur.bottom - cur.top)
+        } else {
+            (0, 0)
+        };
+        let (next_sync, step) = step_post_attach_sync(
+            e.post_attach_sync.get(),
+            cur_w,
+            cur_h,
+            target_w,
+            target_h,
+            Instant::now(),
+        );
+        e.post_attach_sync.set(next_sync);
+        match step {
+            PostAttachStep::StartNudge { nudge_w, target_h } => {
+                e.last_screen_pos.set(None);
+                SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    -ins.left - pad,
+                    -ins.top,
+                    nudge_w,
+                    target_h,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                );
+                return false;
+            }
+            PostAttachStep::WaitNudge => return false,
+            PostAttachStep::RestoreTarget { target_w, target_h } => {
+                e.last_screen_pos.set(None);
+                SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    -ins.left - pad,
+                    -ins.top,
+                    target_w,
+                    target_h,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                );
+                RedrawWindow(
+                    self.hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
+                return false;
+            }
+            PostAttachStep::Normal => {}
+        }
+        if self
+            .content_rect()
+            .is_some_and(|cr| EqualRect(&cr, &pane_r) != 0)
+        {
+            self.sync_screen_pos();
+            return true;
+        }
         e.last_screen_pos.set(None);
         // 永远使用纯异步 SWP_ASYNCWINDOWPOS 且不传 SWP_FRAMECHANGED，彻底杜绝跨进程 SetParent 缩放死锁。
         // 异步调用后不立即读取过期坐标，交由有限次 FIT_TIMER / sample() 兜底 / EqualRect 成立路径补发真实 WM_MOVE。
@@ -1997,9 +2147,6 @@ impl Client {
             target_h,
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
         );
-        if post_attach && size_unchanged {
-            post_attach_size_sync(self.hwnd);
-        }
         false
     }
     // 判断已嵌入子窗口是否相对父容器发生了纯平移（宽高不变），用于识别拖动客户端标题栏。
@@ -2046,6 +2193,10 @@ impl Client {
         }
         // 用户按住鼠标左键拖动微信边缘时不抢尺寸，松手后再自动贴合容器。
         if primary_mouse_down() {
+            return None;
+        }
+        // 同尺寸接入 1px 扰动期间跳过 Refit，由 FIT_TIMER 正常驱动恢复目标尺寸。
+        if matches!(e.post_attach_sync.get(), PostAttachSync::Nudging { .. }) {
             return None;
         }
         let mut pane_r = RECT::default();
@@ -4466,6 +4617,217 @@ fn classify_qq_window_distinguishes_efficiency_classic_and_ignored() {
         );
         assert_eq!(classify_qq_window(eff_style, min_eff_w, min_h - 1, dpi), None);
     }
+}
+
+#[test]
+fn count_qq_classic_windows_handles_hidden_and_dedup() {
+    let obs = |pid, mode, visible| QqWindowObs { pid, mode, visible };
+
+    // 1) 收起到托盘/靠边隐藏的经典模式 QQ 仍被检出；同进程隐藏的 800x600 辅助窗不屏蔽它
+    assert_eq!(
+        count_qq_classic_windows(
+            &[
+                obs(100, QqWindowMode::Classic, false),
+                obs(100, QqWindowMode::Efficiency, false),
+            ],
+            &[]
+        ),
+        1
+    );
+
+    // 2) 同一 PID 多个隐藏经典窗不重复误算
+    assert_eq!(
+        count_qq_classic_windows(
+            &[
+                obs(100, QqWindowMode::Classic, false),
+                obs(100, QqWindowMode::Classic, false),
+            ],
+            &[]
+        ),
+        1
+    );
+
+    // 3) 同一 PID 已有可见经典窗时，附加隐藏经典窗不重复计入
+    assert_eq!(
+        count_qq_classic_windows(
+            &[
+                obs(100, QqWindowMode::Classic, true),
+                obs(100, QqWindowMode::Classic, false),
+            ],
+            &[]
+        ),
+        1
+    );
+
+    // 4) 同一 PID 存在可见效率模式 QQ 时，隐藏经典特征窗不误报
+    assert_eq!(
+        count_qq_classic_windows(
+            &[
+                obs(200, QqWindowMode::Efficiency, true),
+                obs(200, QqWindowMode::Classic, false),
+            ],
+            &[]
+        ),
+        0
+    );
+
+    // 5) 同一 PID 存在已嵌入效率模式 QQ 时，隐藏经典特征窗不误报
+    assert_eq!(
+        count_qq_classic_windows(&[obs(300, QqWindowMode::Classic, false)], &[300]),
+        0
+    );
+
+    // 6) 多 PID 混合：已嵌入 PID 300 忽略，可见效率 PID 200 忽略，隐藏经典 PID 100/101 各计 1，可见经典 PID 102 计 1
+    assert_eq!(
+        count_qq_classic_windows(
+            &[
+                obs(100, QqWindowMode::Classic, false),
+                obs(100, QqWindowMode::Classic, false),
+                obs(101, QqWindowMode::Classic, false),
+                obs(102, QqWindowMode::Classic, true),
+                obs(200, QqWindowMode::Efficiency, true),
+                obs(200, QqWindowMode::Classic, false),
+                obs(300, QqWindowMode::Classic, false),
+            ],
+            &[300]
+        ),
+        3
+    );
+}
+
+#[test]
+fn step_post_attach_sync_transitions() {
+    let t0 = Instant::now();
+
+    // 1) None 状态直通
+    assert_eq!(
+        step_post_attach_sync(PostAttachSync::None, 1490, 949, 1490, 949, t0),
+        (PostAttachSync::None, PostAttachStep::Normal)
+    );
+
+    // 2) Pending 且宽高不同 -> 直接置 None 走常规贴合
+    assert_eq!(
+        step_post_attach_sync(PostAttachSync::Pending, 860, 620, 1490, 949, t0),
+        (PostAttachSync::None, PostAttachStep::Normal)
+    );
+    assert_eq!(
+        step_post_attach_sync(PostAttachSync::Pending, 1490, 948, 1490, 949, t0),
+        (PostAttachSync::None, PostAttachStep::Normal)
+    );
+
+    // 3) Pending 且同尺寸 -> 进入 Nudging 并减 1px 宽
+    let (nudging, step) =
+        step_post_attach_sync(PostAttachSync::Pending, 1490, 949, 1490, 949, t0);
+    assert_eq!(
+        nudging,
+        PostAttachSync::Nudging {
+            nudge_w: 1489,
+            target_w: 1490,
+            target_h: 949,
+            started_at: t0,
+        }
+    );
+    assert_eq!(
+        step,
+        PostAttachStep::StartNudge {
+            nudge_w: 1489,
+            target_h: 949,
+        }
+    );
+    // 宽度边界保底 >= 1
+    assert_eq!(
+        step_post_attach_sync(PostAttachSync::Pending, 1, 100, 1, 100, t0).1,
+        PostAttachStep::StartNudge {
+            nudge_w: 1,
+            target_h: 100,
+        }
+    );
+
+    // 4) 超时窗内未观测到 nudge_w -> WaitNudge 不抢跑恢复
+    assert_eq!(
+        step_post_attach_sync(
+            nudging,
+            1490,
+            949,
+            1490,
+            949,
+            t0 + Duration::from_millis(5)
+        ),
+        (nudging, PostAttachStep::WaitNudge)
+    );
+    assert_eq!(
+        step_post_attach_sync(
+            nudging,
+            1490,
+            949,
+            1490,
+            949,
+            t0 + Duration::from_millis(POST_ATTACH_NUDGE_TIMEOUT_MS - 1)
+        ),
+        (nudging, PostAttachStep::WaitNudge)
+    );
+
+    // 5) 观测到 cur_w == nudge_w -> 立刻置 None 并恢复 target_w
+    assert_eq!(
+        step_post_attach_sync(
+            nudging,
+            1489,
+            949,
+            1490,
+            949,
+            t0 + Duration::from_millis(12)
+        ),
+        (
+            PostAttachSync::None,
+            PostAttachStep::RestoreTarget {
+                target_w: 1490,
+                target_h: 949,
+            }
+        )
+    );
+
+    // 6) 达到 350ms 超时未观测到 nudge_w -> 兜底置 None 并恢复 target_w
+    assert_eq!(
+        step_post_attach_sync(
+            nudging,
+            1490,
+            949,
+            1490,
+            949,
+            t0 + Duration::from_millis(POST_ATTACH_NUDGE_TIMEOUT_MS)
+        ),
+        (
+            PostAttachSync::None,
+            PostAttachStep::RestoreTarget {
+                target_w: 1490,
+                target_h: 949,
+            }
+        )
+    );
+
+    // 7) 目标尺寸变更（宽或高变化） -> 取消 nudge，置 None 走常规贴合
+    assert_eq!(
+        step_post_attach_sync(
+            nudging,
+            1489,
+            949,
+            1500,
+            949,
+            t0 + Duration::from_millis(20)
+        ),
+        (PostAttachSync::None, PostAttachStep::Normal)
+    );
+    assert_eq!(
+        step_post_attach_sync(
+            nudging,
+            1489,
+            949,
+            1490,
+            960,
+            t0 + Duration::from_millis(20)
+        ),
+        (PostAttachSync::None, PostAttachStep::Normal)
+    );
 }
 
 #[cfg(test)]

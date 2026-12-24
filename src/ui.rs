@@ -1381,8 +1381,20 @@ pub struct HostView {
     pub qq_classic_count: usize,
 }
 
+pub(crate) const QQ_EFFICIENCY_TIP: &str = "QQ 仅支持「效率模式」嵌入，经典模式暂不支持";
+
 pub(crate) const QQ_CLASSIC_HINT_LINE2: &str =
     "在 QQ 设置→通用→界面模式 切为「效率模式」后刷新";
+
+pub(crate) fn qq_classic_warn_fg(p: Palette) -> u32 {
+    if p.high_contrast {
+        p.accent
+    } else if p.dark {
+        0xF5C97B
+    } else {
+        0x8A5300
+    }
+}
 
 pub(crate) fn qq_classic_hint_line1(count: usize) -> String {
     format!("检测到 {count} 个 QQ 经典模式窗口（暂不支持嵌入）")
@@ -2164,6 +2176,29 @@ impl Canvas {
         rt.DrawLine(p0, p1, &cache.brush, width, None);
     }
 
+    pub(crate) unsafe fn draw_qq_efficiency_tip(&self, box_: [f32; 4], p: Palette) {
+        let [x, y, w, h] = box_;
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        self.fill(box_, 8.0, p.muted);
+        if p.high_contrast {
+            self.stroke(
+                [x + 0.5, y + 0.5, (w - 1.0).max(0.0), (h - 1.0).max(0.0)],
+                7.5,
+                1.0,
+                p.divider,
+            );
+        }
+        let fg = if p.high_contrast { p.ink } else { p.minor };
+        self.text(
+            QQ_EFFICIENCY_TIP,
+            [x + 10.0, y, (w - 20.0).max(0.0), h],
+            F_SUB,
+            fg,
+        );
+    }
+
     pub(crate) unsafe fn draw_qq_classic_banner(&self, box_: [f32; 4], count: usize, p: Palette) {
         let [x, y, w, h] = box_;
         if count == 0 || w <= 0.0 || h <= 0.0 {
@@ -2172,9 +2207,9 @@ impl Canvas {
         let (bg, border, title_fg, body_fg) = if p.high_contrast {
             (p.muted, p.accent, p.ink, p.minor)
         } else if p.dark {
-            (0x2F291D, 0x5C4B28, 0xF5C97B, 0xD8CCB5)
+            (0x2F291D, 0x5C4B28, qq_classic_warn_fg(p), 0xD8CCB5)
         } else {
-            (0xFFF8EB, 0xE6CFA1, 0x8A5300, 0x5E4B2C)
+            (0xFFF8EB, 0xE6CFA1, qq_classic_warn_fg(p), 0x5E4B2C)
         };
         self.fill(box_, 12.0, bg);
         self.stroke(
@@ -5136,10 +5171,12 @@ fn dcomp_font_and_fallback_contracts() {
 fn qq_classic_hint_fits_dialog_and_toast_width() {
     unsafe {
         let canvas = Canvas::new().expect("Canvas::new");
+        let w_tip = canvas.measure_text(QQ_EFFICIENCY_TIP, F_SUB);
         let w1 = canvas.measure_text(&qq_classic_hint_line1(99), F_SUB);
         let w2 = canvas.measure_text(QQ_CLASSIC_HINT_LINE2, F_SUB);
         let wt = canvas.measure_text(&qq_classic_toast_text(99), F_BTN);
         // 400 DIP 弹窗卡片宽 352，左右内边距各 10 -> 文本区 332 DIP
+        assert!(w_tip <= 324.0, "efficiency tip too wide for 400 DIP dialog: {w_tip}");
         assert!(w1 <= 324.0, "line1 too wide for 400 DIP dialog: {w1}");
         assert!(w2 <= 324.0, "line2 too wide for 400 DIP dialog: {w2}");
         // Toast 最大宽 520 DIP，左右内边距共 40 -> 文本区 480 DIP

@@ -380,6 +380,13 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
         }
         WM_SIZE => {
             if wp as u32 == SIZE_RESTORED {
+                let prev_lp = GetPropW(w, w!("MOW_SIZE_LP")) as isize;
+                if prev_lp != 0 && prev_lp != lp {
+                    SetPropW(w, w!("MOW_SIZE_PREV_DIFF_LP"), prev_lp as HANDLE);
+                    let diff_cnt =
+                        (GetPropW(w, w!("MOW_SIZE_DIFF_CNT")) as usize).saturating_add(1);
+                    SetPropW(w, w!("MOW_SIZE_DIFF_CNT"), diff_cnt as HANDLE);
+                }
                 let cnt = (GetPropW(w, w!("MOW_SIZE_CNT")) as usize).saturating_add(1);
                 SetPropW(w, w!("MOW_SIZE_CNT"), cnt as HANDLE);
                 SetPropW(w, w!("MOW_SIZE_LP"), lp as HANDLE);
@@ -396,11 +403,15 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
         MOCK_SIZE_INFO => match wp {
             0 => GetPropW(w, w!("MOW_SIZE_LP")) as isize,
             1 => GetPropW(w, w!("MOW_SIZE_CNT")) as isize,
+            2 => GetPropW(w, w!("MOW_SIZE_DIFF_CNT")) as isize,
             3 => {
                 RemovePropW(w, w!("MOW_SIZE_CNT"));
                 RemovePropW(w, w!("MOW_SIZE_LP"));
+                RemovePropW(w, w!("MOW_SIZE_DIFF_CNT"));
+                RemovePropW(w, w!("MOW_SIZE_PREV_DIFF_LP"));
                 0
             }
+            4 => GetPropW(w, w!("MOW_SIZE_PREV_DIFF_LP")) as isize,
             _ => 0,
         },
         WM_WINDOWPOSCHANGING => {
@@ -1290,20 +1301,23 @@ fn mock_qq_classic() {
             );
         }
         let dpi = GetDpiForSystem() as i32;
-        // 复现真机 Windows 11 QQ NT 经典模式主窗样式（含 WS_THICKFRAME、缺 WS_MAXIMIZEBOX）与 400px 窄宽。
+        // 复现真机 Windows 11 QQ NT 经典模式主窗样式（含 WS_THICKFRAME、缺 WS_MAXIMIZEBOX）与 400px 窄宽，
+        // 以及 QQ 进程后台常见的隐藏辅助窗（800×600 带 WS_MAXIMIZEBOX，无 WS_VISIBLE）。
         let classic_style = 0x14C6_0000u32;
-        for (title, width, height, render) in [
-            (w!("QQ"), 400, 640, true),
-            (w!("设置"), 400, 640, true),
-            (w!("QQ 登录"), 400, 640, true),
-            (w!("QQ"), 220, 500, true),
-            (w!("QQ"), 400, 640, false),
+        let hidden_aux_style = WS_THICKFRAME | WS_MAXIMIZEBOX;
+        for (title, width, height, render, style) in [
+            (w!("QQ"), 400, 640, true, classic_style),
+            (w!("QQ"), 800, 600, true, hidden_aux_style),
+            (w!("设置"), 400, 640, true, classic_style),
+            (w!("QQ 登录"), 400, 640, true, classic_style),
+            (w!("QQ"), 220, 500, true, classic_style),
+            (w!("QQ"), 400, 640, false, classic_style),
         ] {
             let w = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP,
                 class,
                 title,
-                classic_style,
+                style,
                 45,
                 66,
                 width * dpi / 96,
@@ -8682,6 +8696,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
                 let mut r = RECT::default();
                 GetWindowRect(w, &mut r);
                 if pid == qq_proc.0.dwProcessId
+                    && IsWindowVisible(w) != 0
                     && !FindWindowExW(w, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null())
                         .is_null()
                     && r.right - r.left >= 350
@@ -8706,6 +8721,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
         );
         let dpi = GetDpiForWindow(host).max(96) as i32;
         let px = |n: i32| (n * dpi + 48) / 96;
+        let lp = |x: i32, y: i32| ((y as isize) << 16) | (x as isize & 0xffff);
 
         // 1) 空态浅色主画布截图 + 手动 F5 刷新弹 toast
         frame(host, "qq_classic_vacant_light");
@@ -8729,10 +8745,32 @@ fn qq_classic_mode_ignored_and_guides_user() {
         });
         let ar = rect(add_dlg);
         assert_eq!(ar.right - ar.left, px(400));
-        assert_eq!(ar.bottom - ar.top, px(526));
+        assert_eq!(ar.bottom - ar.top, px(540));
+        // 点击「刷新发现」即时反馈（经典模式检出态）
+        send(add_dlg, WM_LBUTTONUP, 0, lp(px(60), px(500)));
         frame(add_dlg, "qq_classic_add_empty_light");
         send(add_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
         wait_for("add dialog closed", || IsWindow(add_dlg) == 0);
+
+        // 2b) 经典模式 QQ 收起到托盘/隐藏后（IsWindowVisible == 0），仍被检出且不误把隐藏 800×600 辅助窗接入
+        ShowWindow(classic_hwnd, SW_HIDE);
+        wait_for("classic QQ hidden", || IsWindowVisible(classic_hwnd) == 0);
+        send(host, WM_KEYDOWN, VK_F5 as usize, 0);
+        wait_for("hidden classic QQ still detected without entering clients", || {
+            send(host, QUERY_STATE, 9, 0) == 1 && list_count(host) == 0
+        });
+        PostMessageW(host, WM_COMMAND, 102, 0);
+        wait_for("add dialog opens with hidden classic banner", || {
+            add_dlg = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
+            !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
+        });
+        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(540));
+        send(add_dlg, WM_LBUTTONUP, 0, lp(px(60), px(500)));
+        assert_eq!(send(host, QUERY_STATE, 9, 0), 1);
+        send(add_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("add dialog closed after hidden check", || IsWindow(add_dlg) == 0);
+        ShowWindow(classic_hwnd, SW_SHOW);
+        wait_for("classic QQ visible again", || IsWindowVisible(classic_hwnd) != 0);
 
         PostMessageW(host, WM_COMMAND, 114, 0);
         let mut manage_dlg = null_mut();
@@ -8771,7 +8809,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
             add_dlg = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
             !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
         });
-        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(526));
+        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(540));
         frame(add_dlg, "qq_classic_add_3rows_dark");
         send(add_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
         wait_for("add dialog dark closed", || IsWindow(add_dlg) == 0);
@@ -8794,15 +8832,19 @@ fn qq_classic_mode_ignored_and_guides_user() {
             add_dlg = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
             !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
         });
-        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(526));
+        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(540));
         frame(add_dlg, "qq_classic_add_3rows_light");
 
-        // 5) 打开弹窗期间退出经典模式 QQ：自动刷新后提示消失且弹窗高度收缩回 462 DIP
+        // 5) 打开弹窗期间退出经典模式 QQ：自动刷新后横幅切回轻量常驻行且弹窗高度收缩回 516 DIP
         drop(qq_proc);
         wait_for("classic QQ gone and add dialog resized back", || {
             send(host, QUERY_STATE, 9, 0) == 0
-                && rect(add_dlg).bottom - rect(add_dlg).top == px(462)
+                && rect(add_dlg).bottom - rect(add_dlg).top == px(516)
         });
+        // 无经典模式下点击「刷新发现」更新状态反馈并保持 516 DIP 高度
+        send(add_dlg, WM_LBUTTONUP, 0, lp(px(60), px(476)));
+        assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(516));
+        frame(add_dlg, "qq_classic_add_refreshed_no_classic_light");
         send(add_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
         wait_for("add dialog closed after shrink", || IsWindow(add_dlg) == 0);
 
@@ -8938,19 +8980,29 @@ fn qq_reattach_with_retained_config_triggers_post_attach_repaint() {
             (host1_rect.left, host1_rect.top, host1_rect.right, host1_rect.bottom),
             "second launch must restore the saved host window rect"
         );
+        let target_w = (embedded_pane.right - embedded_pane.left) + 2 * pad;
+        let target_h = (embedded_pane.bottom - embedded_pane.top) + pad;
+        let expected_nudge_lp = ((target_h as usize) << 16) | ((target_w - 1) as usize);
         send(q2, MOCK_SIZE_INFO, 3, 0);
         send(q2, MOCK_PAINT_INFO, 1, 0);
         send(host2, WM_COMMAND, 109, 0);
-        wait_for("qq #2 re-embedded with same geometry", || {
-            in_host(host2, q2) && qq_fills_pane(q2) && send(q2, MOCK_SIZE_INFO, 1, 0) >= 2
+        wait_for("qq #2 re-embedded with real width nudge and restored", || {
+            in_host(host2, q2)
+                && qq_fills_pane(q2)
+                && send(q2, MOCK_SIZE_INFO, 2, 0) >= 2
+                && send(q2, MOCK_SIZE_INFO, 4, 0) as usize == expected_nudge_lp
         });
-        let target_w = (embedded_pane.right - embedded_pane.left) + 2 * pad;
-        let target_h = (embedded_pane.bottom - embedded_pane.top) + pad;
         let lp = send(q2, MOCK_SIZE_INFO, 0, 0) as usize;
         assert_eq!(
             ((lp >> 16) & 0xffff, lp & 0xffff),
             (target_h as usize, target_w as usize),
-            "post-attach WM_SIZE must carry the fitted QQ client size"
+            "post-attach final WM_SIZE must restore the exact fitted QQ client size"
+        );
+        let prev_diff_lp = send(q2, MOCK_SIZE_INFO, 4, 0) as usize;
+        assert_eq!(
+            ((prev_diff_lp >> 16) & 0xffff, prev_diff_lp & 0xffff),
+            (target_h as usize, (target_w - 1) as usize),
+            "same-size reattach must pass through a real target_w - 1 resize before restoring"
         );
         wait_for("qq #2 repaint after same-size reattach", || {
             send(q2, MOCK_PAINT_INFO, 0, 0) > 0
@@ -9029,22 +9081,43 @@ fn qq_switch_to_classic_while_embedded_detaches_then_reattaches() {
         wait_for("efficiency QQ rediscovered", || {
             IsWindow(q) != 0 && list_count(host) == 1 && send(host, QUERY_STATE, 9, 0) == 0
         });
+        let target_w = embedded_outer.right - embedded_outer.left;
+        let target_h = embedded_outer.bottom - embedded_outer.top;
+        let expected_nudge_lp = ((target_h as usize) << 16) | ((target_w - 1) as usize);
         send(q, MOCK_SIZE_INFO, 3, 0);
         send(q, MOCK_PAINT_INFO, 1, 0);
         send(host, WM_COMMAND, 109, 0);
-        wait_for("same-geometry reattach laid out and resized", || {
-            in_host(host, q) && qq_fills_pane(q) && send(q, MOCK_SIZE_INFO, 1, 0) >= 2
+        wait_for("same-geometry reattach nudged width and restored exact pane fit", || {
+            in_host(host, q)
+                && qq_fills_pane(q)
+                && send(q, MOCK_SIZE_INFO, 2, 0) >= 2
+                && send(q, MOCK_SIZE_INFO, 4, 0) as usize == expected_nudge_lp
         });
         wait_for("reattached QQ repainted", || send(q, MOCK_PAINT_INFO, 0, 0) > 0);
         let dpi = GetDpiForWindow(q).max(96) as i32;
         let pad = (4 * dpi + 48) / 96;
         let pane2 = rect(GetParent(q));
-        let target_w = (pane2.right - pane2.left) + 2 * pad;
-        let target_h = (pane2.bottom - pane2.top) + pad;
+        assert_eq!((pane2.right - pane2.left) + 2 * pad, target_w);
+        assert_eq!((pane2.bottom - pane2.top) + pad, target_h);
         let lp = send(q, MOCK_SIZE_INFO, 0, 0) as usize;
         assert_eq!(
             ((lp >> 16) & 0xffff, lp & 0xffff),
             (target_h as usize, target_w as usize)
+        );
+        let prev_diff_lp = send(q, MOCK_SIZE_INFO, 4, 0) as usize;
+        assert_eq!(
+            ((prev_diff_lp >> 16) & 0xffff, prev_diff_lp & 0xffff),
+            (target_h as usize, (target_w - 1) as usize)
+        );
+        let r2 = rect(q);
+        assert_eq!(
+            (r2.left, r2.top, r2.right, r2.bottom),
+            (
+                embedded_outer.left,
+                embedded_outer.top,
+                embedded_outer.right,
+                embedded_outer.bottom
+            )
         );
         assert_ne!(IsWindowVisible(q), 0);
         assert_ne!(IsWindowVisible(GetParent(q)), 0);

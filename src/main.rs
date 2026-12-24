@@ -1513,6 +1513,14 @@ impl App {
         }
     }
 
+    fn embedded_qq_pids(&self) -> Vec<u32> {
+        self.clients
+            .iter()
+            .filter(|c| c.kind == Kind::Qq && c.embedded.is_some())
+            .map(|c| c.pid)
+            .collect()
+    }
+
     unsafe fn detach_classic_clients(&mut self) -> bool {
         let mut i = self.clients.len();
         let mut detached = 0usize;
@@ -1536,7 +1544,7 @@ impl App {
         if detached == 0 {
             return false;
         }
-        self.qq_classic_count = client::discover_qq_classic_count();
+        self.qq_classic_count = client::discover_qq_classic_count(&self.embedded_qq_pids());
         self.refresh_list();
         self.layout();
         let dlg = ACTIVE_DLG.get();
@@ -1947,7 +1955,7 @@ impl App {
             changed = true;
             added += 1;
         }
-        let qq_classic_count = client::discover_qq_classic_count();
+        let qq_classic_count = client::discover_qq_classic_count(&self.embedded_qq_pids());
         let classic_changed = qq_classic_count != self.qq_classic_count;
         self.qq_classic_count = qq_classic_count;
         if changed {
@@ -4176,6 +4184,9 @@ unsafe fn run_pending_modal(host: HWND) {
         let unread_items = app.unread_items();
         let only_unread = app.only_unread;
         let settings_snap = app.settings_snap(None);
+        if matches!(modal, PendingModal::AddDialog) {
+            app.scan();
+        }
         let manage_init = (app.manage_rows(), app.manage_summary(), app.qq_classic_count);
         let rename_init = match &modal {
             PendingModal::RenameAccount(cid) => app.index_of(*cid).map(|i| {
@@ -4420,7 +4431,10 @@ unsafe fn run_pending_modal(host: HWND) {
                         let status = match act {
                             dialogs::ManageAction::Refresh => {
                                 app.scan();
-                                format!("已刷新，共 {} 个窗口", app.clients.len())
+                                dialogs::manage_refresh_status(
+                                    app.clients.len(),
+                                    app.qq_classic_count,
+                                )
                             }
                             dialogs::ManageAction::Attach(cid) => {
                                 if app.index_of(cid).is_none() {

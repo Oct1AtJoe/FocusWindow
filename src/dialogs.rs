@@ -913,6 +913,14 @@ struct ManageState<'a> {
     on_action: &'a mut dyn FnMut(ManageAction) -> (Vec<ManageRow>, String, usize),
 }
 
+pub(crate) fn manage_refresh_status(total: usize, qq_classic_count: usize) -> String {
+    if qq_classic_count > 0 {
+        format!("已刷新，共 {total} 个窗口（检测到 {qq_classic_count} 个 QQ 经典模式）")
+    } else {
+        format!("已刷新，共 {total} 个窗口")
+    }
+}
+
 fn manage_extra(qq_classic_count: usize) -> f32 {
     if qq_classic_count > 0 { 62.0 } else { 0.0 }
 }
@@ -1326,22 +1334,84 @@ struct AddState<'a> {
     dark: bool,
     candidates: Vec<ManageRow>,
     qq_classic_count: usize,
+    refresh_seq: u32,
+    feedback: Option<(String, bool)>,
     hover: i32,
     done: bool,
     canvas: Canvas,
     on_action: &'a mut dyn FnMut(AddAction) -> (Vec<ManageRow>, usize, bool),
 }
 
-fn add_extra(qq_classic_count: usize) -> f32 {
-    if qq_classic_count > 0 { 64.0 } else { 0.0 }
+impl AddState<'_> {
+    fn sync_feedback(&mut self) {
+        if self.refresh_seq > 0 {
+            self.feedback = Some(add_refresh_feedback(
+                self.candidates.len(),
+                self.qq_classic_count,
+                self.refresh_seq,
+            ));
+        }
+    }
+}
+
+const ADD_TIP_Y: f32 = 206.0;
+const ADD_TIP_H: f32 = 28.0;
+const ADD_BANNER_H: f32 = 52.0;
+
+fn add_banner_h(qq_classic_count: usize) -> f32 {
+    if qq_classic_count > 0 {
+        ADD_BANNER_H
+    } else {
+        ADD_TIP_H
+    }
+}
+
+fn add_section_y(qq_classic_count: usize) -> f32 {
+    ADD_TIP_Y + add_banner_h(qq_classic_count) + 12.0
+}
+
+fn add_list_y(qq_classic_count: usize) -> f32 {
+    add_section_y(qq_classic_count) + 26.0
+}
+
+fn add_status_y(qq_classic_count: usize) -> f32 {
+    add_list_y(qq_classic_count) + 160.0
+}
+
+fn add_footer_y(qq_classic_count: usize) -> f32 {
+    add_status_y(qq_classic_count) + 26.0
 }
 
 fn add_height_dip(qq_classic_count: usize) -> i32 {
-    if qq_classic_count > 0 { 526 } else { 462 }
+    (add_footer_y(qq_classic_count) + 38.0 + 20.0) as i32
+}
+
+fn add_refresh_feedback(
+    candidates: usize,
+    qq_classic_count: usize,
+    refresh_seq: u32,
+) -> (String, bool) {
+    let prefix = if refresh_seq > 1 {
+        format!("已刷新({refresh_seq})")
+    } else {
+        "已刷新".to_owned()
+    };
+    if qq_classic_count > 0 {
+        let msg = if candidates > 0 {
+            format!("{prefix}：待接入 {candidates} 个，另有 {qq_classic_count} 个 QQ 经典模式")
+        } else {
+            format!("{prefix}：检测到 {qq_classic_count} 个 QQ 经典模式，请切换「效率模式」")
+        };
+        (msg, true)
+    } else if candidates > 0 {
+        (format!("{prefix}，发现 {candidates} 个待接入窗口"), false)
+    } else {
+        (format!("{prefix}，暂未发现可接入窗口"), false)
+    }
 }
 
 // 1=close, 2=launch wechat, 3=launch qq, 4=refresh, 5=done, 100+i*2=attach, 100+i*2+1=locate
-fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
+fn add_hit_raw(candidates_len: usize, qq_classic_count: usize, dx: f32, dy: f32) -> i32 {
     if (352.0..=384.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
         return 1;
     }
@@ -1353,9 +1423,9 @@ fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
             return 3;
         }
     }
-    let extra = add_extra(st.qq_classic_count);
-    for (i, _) in st.candidates.iter().take(3).enumerate() {
-        let y = 238.0 + extra + i as f32 * 52.0;
+    let list_y = add_list_y(qq_classic_count);
+    for i in 0..candidates_len.min(3) {
+        let y = list_y + i as f32 * 52.0;
         if dy >= y && dy < y + 52.0 {
             if (312.0..=376.0).contains(&dx) && (y + 10.0..=y + 42.0).contains(&dy) {
                 return 100 + (i as i32) * 2;
@@ -1365,7 +1435,8 @@ fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
             }
         }
     }
-    if (404.0 + extra..=442.0 + extra).contains(&dy) {
+    let footer_y = add_footer_y(qq_classic_count);
+    if (footer_y..=footer_y + 38.0).contains(&dy) {
         if (24.0..=114.0).contains(&dx) {
             return 4;
         }
@@ -1374,6 +1445,10 @@ fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
         }
     }
     0
+}
+
+fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
+    add_hit_raw(st.candidates.len(), st.qq_classic_count, dx, dy)
 }
 
 unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
@@ -1404,23 +1479,34 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
         st.canvas.text(kind.label(), [x, 156.0, 170.0, 24.0], F_BTN, p.ink);
     }
 
-    let extra = add_extra(st.qq_classic_count);
+    // 双层互斥提示：无经典模式时展示轻量常驻行，检出经典模式时同位展开为黄色引导横幅。
     if st.qq_classic_count > 0 {
+        st.canvas.draw_qq_classic_banner(
+            [24.0, ADD_TIP_Y, cw - 48.0, ADD_BANNER_H],
+            st.qq_classic_count,
+            p,
+        );
+    } else {
         st.canvas
-            .draw_qq_classic_banner([24.0, 206.0, cw - 48.0, 52.0], st.qq_classic_count, p);
+            .draw_qq_efficiency_tip([24.0, ADD_TIP_Y, cw - 48.0, ADD_TIP_H], p);
     }
 
-    st.canvas.text("已发现的独立窗口", [24.0, 212.0 + extra, 240.0, 20.0], F_MENU, p.ink);
+    let section_y = add_section_y(st.qq_classic_count);
+    let list_y = add_list_y(st.qq_classic_count);
+    let status_y = add_status_y(st.qq_classic_count);
+    let footer_y = add_footer_y(st.qq_classic_count);
+
+    st.canvas.text("已发现的独立窗口", [24.0, section_y, 240.0, 20.0], F_MENU, p.ink);
     if st.candidates.is_empty() {
         st.canvas.text(
             "暂无待接入窗口，登录后点下方「刷新发现」。",
-            [24.0, 272.0 + extra, cw - 48.0, 24.0],
+            [24.0, list_y + 64.0, cw - 48.0, 24.0],
             F_SUB_C,
             p.minor,
         );
     } else {
         for (i, row) in st.candidates.iter().take(3).enumerate() {
-            let y = 238.0 + extra + i as f32 * 52.0;
+            let y = list_y + i as f32 * 52.0;
             st.canvas.draw_platform_badge(24.0, y + 12.0, 26.0, row.kind);
             st.canvas.text(&row.name, [58.0, y + 6.0, 180.0, 22.0], F_ACC, p.ink);
             st.canvas.text(
@@ -1439,12 +1525,25 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
         }
     }
 
-    if st.hover == 4 {
-        st.canvas.fill([18.0, 404.0 + extra, 96.0, 38.0], 19.0, p.hover);
+    if let Some((msg, is_warn)) = &st.feedback {
+        let fg = if *is_warn {
+            ui::qq_classic_warn_fg(p)
+        } else if !st.candidates.is_empty() {
+            p.accent
+        } else if p.high_contrast {
+            p.ink
+        } else {
+            p.minor
+        };
+        st.canvas.text(msg, [24.0, status_y, cw - 48.0, 20.0], F_SUB, fg);
     }
-    st.canvas.text("刷新发现", [24.0, 404.0 + extra, 84.0, 38.0], F_MENU, p.accent);
-    st.canvas.fill([292.0, 404.0 + extra, 84.0, 38.0], 19.0, if st.hover == 5 { p.hover } else { p.muted });
-    st.canvas.text("完成", [292.0, 404.0 + extra, 84.0, 38.0], F_BTN, p.ink);
+
+    if st.hover == 4 {
+        st.canvas.fill([18.0, footer_y, 96.0, 38.0], 19.0, p.hover);
+    }
+    st.canvas.text("刷新发现", [24.0, footer_y, 84.0, 38.0], F_MENU, p.accent);
+    st.canvas.fill([292.0, footer_y, 84.0, 38.0], 19.0, if st.hover == 5 { p.hover } else { p.muted });
+    st.canvas.text("完成", [292.0, footer_y, 84.0, 38.0], F_BTN, p.ink);
     st.canvas.finish(w);
 }
 
@@ -1471,6 +1570,7 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
             let (rows, qq_classic_count, _) = (st.on_action)(AddAction::Refresh);
             st.candidates = rows;
             st.qq_classic_count = qq_classic_count;
+            st.sync_feedback();
             sync_dialog_size(w, 400, add_height_dip(st.qq_classic_count));
             InvalidateRect(w, null(), 0);
             return 0;
@@ -1508,6 +1608,7 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
                         st.done = true;
                         PostMessageW(w, WM_NULL, 0, 0);
                     } else {
+                        st.sync_feedback();
                         sync_dialog_size(w, 400, add_height_dip(st.qq_classic_count));
                         InvalidateRect(w, null(), 0);
                     }
@@ -1521,6 +1622,7 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
                         st.done = true;
                         PostMessageW(w, WM_NULL, 0, 0);
                     } else {
+                        st.sync_feedback();
                         sync_dialog_size(w, 400, add_height_dip(st.qq_classic_count));
                         InvalidateRect(w, null(), 0);
                     }
@@ -1529,6 +1631,8 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
                     let (rows, qq_classic_count, _) = (st.on_action)(AddAction::Refresh);
                     st.candidates = rows;
                     st.qq_classic_count = qq_classic_count;
+                    st.refresh_seq = st.refresh_seq.saturating_add(1);
+                    st.sync_feedback();
                     sync_dialog_size(w, 400, add_height_dip(st.qq_classic_count));
                     InvalidateRect(w, null(), 0);
                 }
@@ -1548,6 +1652,7 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
                             st.done = true;
                             PostMessageW(w, WM_NULL, 0, 0);
                         } else {
+                            st.sync_feedback();
                             sync_dialog_size(w, 400, add_height_dip(st.qq_classic_count));
                             InvalidateRect(w, null(), 0);
                         }
@@ -1609,6 +1714,8 @@ pub unsafe fn show_add(
         dark,
         candidates,
         qq_classic_count,
+        refresh_seq: 0,
+        feedback: None,
         hover: 0,
         done: false,
         canvas,
@@ -1867,4 +1974,85 @@ pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
     drop(scrim);
     SetForegroundWindow(host);
     state.back_to_settings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_dialog_layout_and_hit_coordinates() {
+        assert_eq!(add_height_dip(0), 516);
+        assert_eq!(add_height_dip(1), 540);
+        assert_eq!(add_height_dip(3), 540);
+        assert_eq!(add_footer_y(0), 458.0);
+        assert_eq!(add_footer_y(1), 482.0);
+
+        // 公共上部按钮
+        assert_eq!(add_hit_raw(0, 0, 368.0, 34.0), 1);
+        assert_eq!(add_hit_raw(0, 0, 100.0, 140.0), 2);
+        assert_eq!(add_hit_raw(0, 0, 290.0, 140.0), 3);
+
+        // qq_classic_count == 0：候选列表与底栏命中
+        let y0 = add_list_y(0);
+        assert_eq!(add_hit_raw(3, 0, 340.0, y0 + 20.0), 100);
+        assert_eq!(add_hit_raw(3, 0, 270.0, y0 + 20.0), 101);
+        assert_eq!(add_hit_raw(3, 0, 340.0, y0 + 52.0 * 2.0 + 20.0), 104);
+        assert_eq!(add_hit_raw(3, 0, 60.0, add_footer_y(0) + 18.0), 4);
+        assert_eq!(add_hit_raw(3, 0, 330.0, add_footer_y(0) + 18.0), 5);
+        // 状态行区域不误触底栏按钮
+        assert_eq!(add_hit_raw(3, 0, 60.0, add_status_y(0) + 10.0), 0);
+
+        // qq_classic_count > 0：横幅展开后下移 24 DIP，旧底栏坐标不再命中
+        let y1 = add_list_y(1);
+        assert_eq!(y1 - y0, 24.0);
+        assert_eq!(add_hit_raw(2, 1, 340.0, y1 + 20.0), 100);
+        assert_eq!(add_hit_raw(2, 1, 270.0, y1 + 52.0 + 20.0), 103);
+        assert_eq!(add_hit_raw(2, 1, 60.0, add_footer_y(1) + 18.0), 4);
+        assert_eq!(add_hit_raw(2, 1, 330.0, add_footer_y(1) + 18.0), 5);
+        assert_eq!(add_hit_raw(2, 1, 60.0, add_footer_y(0) + 10.0), 0);
+    }
+
+    #[test]
+    fn add_and_manage_feedback_texts_fit_dialog_width() {
+        let (none1, warn0) = add_refresh_feedback(0, 0, 1);
+        let (none2, _) = add_refresh_feedback(0, 0, 2);
+        assert!(!warn0);
+        assert_ne!(none1, none2, "repeated refresh must visibly update feedback");
+
+        let (found1, warn_found) = add_refresh_feedback(3, 0, 1);
+        assert!(!warn_found);
+        assert!(found1.contains("3"));
+
+        let (classic_only, warn_c1) = add_refresh_feedback(0, 2, 1);
+        assert!(warn_c1);
+        assert!(classic_only.contains("2") && classic_only.contains("效率模式"));
+
+        let (classic_both, warn_c2) = add_refresh_feedback(3, 2, 2);
+        assert!(warn_c2);
+        assert!(classic_both.contains("3") && classic_both.contains("2"));
+
+        unsafe {
+            let canvas = Canvas::new().expect("Canvas::new");
+            let cases = [
+                add_refresh_feedback(0, 0, 1).0,
+                add_refresh_feedback(0, 0, 99).0,
+                add_refresh_feedback(99, 0, 99).0,
+                add_refresh_feedback(0, 99, 1).0,
+                add_refresh_feedback(0, 99, 99).0,
+                add_refresh_feedback(99, 99, 1).0,
+                add_refresh_feedback(99, 99, 99).0,
+                manage_refresh_status(99, 0),
+                manage_refresh_status(99, 99),
+            ];
+            // 400 DIP 弹窗内左右各 24 DIP 边距 -> 文本区宽 352 DIP
+            for text in cases {
+                let w = canvas.measure_text(&text, F_SUB);
+                assert!(
+                    w <= 352.0,
+                    "dialog status text too wide for 400 DIP dialog ({w} > 352): {text}"
+                );
+            }
+        }
+    }
 }
