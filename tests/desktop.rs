@@ -8225,3 +8225,337 @@ fn dual_wechat_switch_has_no_empty_gap_or_dirty_right() {
         println!("PASS: dual wechat switch keeps right pane covered with zero empty gap or right-area invalidation ({total_samples} samples)");
     });
 }
+
+#[test]
+fn modal_scrim_theme_sync_nested_confirm_and_click_close() {
+    test_desktop("scrim-modal", |exe, mock, label| unsafe {
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        let qq_proc = spawn(&qq, "--exact mock_qq", label);
+        let mut q = null_mut();
+        let mut q_extra = null_mut();
+        wait_for("scrim QQ ready", || {
+            q = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            q_extra = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            !q.is_null() && !q_extra.is_null()
+        });
+        ShowWindowAsync(q_extra, SW_HIDE);
+        wait_for("scrim extra QQ hidden", || IsWindowVisible(q_extra) == 0);
+        let config = exe.with_extension("json");
+        fs::write(
+            &config,
+            r#"{"theme": 205, "auto_attach_authorized": true}"#,
+        )
+        .unwrap();
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("scrim host ready", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("scrim both attached", || {
+            GetAncestor(wx, GA_ROOT) == host && GetAncestor(q, GA_ROOT) == host
+        });
+
+        let find_scrim = || {
+            let mut list = Vec::new();
+            let mut w = GetTopWindow(null_mut());
+            while !w.is_null() {
+                let mut cls = [0u16; 64];
+                let n = GetClassNameW(w, cls.as_mut_ptr(), 64);
+                if String::from_utf16_lossy(&cls[..n.max(0) as usize]) == "FocusWindow.Scrim" {
+                    list.push(w);
+                }
+                w = GetWindow(w, GW_HWNDNEXT);
+            }
+            list
+        };
+        let z_index = |target: HWND| -> Option<usize> {
+            let mut w = GetTopWindow(null_mut());
+            let mut i = 0;
+            while !w.is_null() {
+                if w == target {
+                    return Some(i);
+                }
+                w = GetWindow(w, GW_HWNDNEXT);
+                i += 1;
+            }
+            None
+        };
+        let alpha_of = |w: HWND| -> (u8, u32) {
+            let mut key = 0u32;
+            let mut alpha = 0u8;
+            let mut flags = 0u32;
+            assert_ne!(
+                GetLayeredWindowAttributes(w, &mut key, &mut alpha, &mut flags),
+                0
+            );
+            (alpha, flags)
+        };
+
+        // 1) 设置弹窗遮罩：覆盖整主窗（含右侧嵌入微信/QQ 区域），Z 序 dlg > scrim > host。
+        PostMessageW(host, WM_COMMAND, 104, 0);
+        let mut set_dlg = null_mut();
+        let mut scrim = null_mut();
+        wait_for("settings dialog with scrim", || {
+            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            let list = find_scrim();
+            if !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0 && list.len() == 1 {
+                scrim = list[0];
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(GetWindow(scrim, GW_OWNER), host);
+        let ex = GetWindowLongW(scrim, GWL_EXSTYLE) as u32;
+        assert_ne!(ex & WS_EX_LAYERED, 0, "scrim must be layered");
+        assert_ne!(ex & WS_EX_NOACTIVATE, 0, "scrim must not activate");
+        assert_ne!(
+            GetWindowLongW(scrim, GWL_STYLE) as u32 & WS_POPUP,
+            0,
+            "scrim must be popup"
+        );
+        assert_ne!(IsWindowVisible(scrim), 0);
+        assert_eq!(IsWindowEnabled(host), 0);
+        let hr = rect(host);
+        let sr = rect(scrim);
+        assert_eq!(
+            (sr.left, sr.top, sr.right, sr.bottom),
+            (hr.left, hr.top, hr.right, hr.bottom),
+            "scrim must cover full host rect including embedded pane area"
+        );
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        assert!(sr.right - sr.left >= px(600), "host must include embedded pane width");
+        assert!(z_index(set_dlg).unwrap() < z_index(scrim).unwrap());
+        assert!(z_index(scrim).unwrap() < z_index(host).unwrap());
+        let (alpha, flags) = alpha_of(scrim);
+        assert_eq!(alpha, 0x47, "light scrim alpha");
+        assert_ne!(flags & LWA_ALPHA, 0);
+        frame(set_dlg, "scrim_settings_light");
+
+        // 2) 设置内切换深/浅色，遮罩 alpha 实时同步 0x7A / 0x47。
+        let s_dpi = GetDpiForWindow(set_dlg).max(96) as i32;
+        let spx = |n: i32| (n * s_dpi + 48) / 96;
+        let set_lp = |x: i32, y: i32| (((spx(y) as u16) as isize) << 16) | ((spx(x) as u16) as isize);
+        send(set_dlg, WM_LBUTTONUP, 0, set_lp(345, 118));
+        wait_for("dark scrim alpha", || alpha_of(scrim).0 == 0x7A);
+        frame(set_dlg, "scrim_settings_dark");
+        send(set_dlg, WM_LBUTTONUP, 0, set_lp(215, 118));
+        wait_for("light scrim alpha", || alpha_of(scrim).0 == 0x47);
+
+        // 3) 嵌套确认框（点开机自启）：不叠第二层遮罩，且点击遮罩不会绕过确认框关掉外层设置。
+        PostMessageW(set_dlg, WM_LBUTTONUP, 0, set_lp(300, 255) as isize);
+        let mut confirm = null_mut();
+        wait_for("nested autostart confirm", || {
+            confirm = FindWindowW(w!("FocusWindow.Confirm"), w!("启用开机自动启动？"));
+            !confirm.is_null() && IsWindowVisible(confirm) != 0
+        });
+        assert_eq!(GetWindow(confirm, GW_OWNER), set_dlg);
+        assert_eq!(
+            find_scrim().len(),
+            1,
+            "nested confirm must not stack a second scrim"
+        );
+        assert_eq!(find_scrim().first().copied(), Some(scrim));
+        assert_eq!(IsWindowEnabled(set_dlg), 0);
+        let sc_lp = (((px(10) as u16) as isize) << 16) | ((px(10) as u16) as isize);
+        send(scrim, WM_LBUTTONDOWN, 1, sc_lp);
+        thread::sleep(Duration::from_millis(30));
+        assert_ne!(IsWindow(set_dlg), 0);
+        send(scrim, WM_LBUTTONUP, 0, sc_lp);
+        thread::sleep(Duration::from_millis(80));
+        assert_ne!(
+            IsWindow(set_dlg),
+            0,
+            "scrim click must not close disabled outer settings under nested confirm"
+        );
+        assert_ne!(IsWindow(confirm), 0);
+        assert_eq!(find_scrim().len(), 1);
+        send(confirm, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("nested confirm cancelled", || {
+            IsWindow(confirm) == 0 && IsWindow(set_dlg) != 0 && IsWindowEnabled(set_dlg) != 0
+        });
+
+        // 4) 按下并抬起遮罩关闭设置弹窗，宿主恢复可用，遮罩销毁。
+        send(scrim, WM_LBUTTONDOWN, 1, sc_lp);
+        thread::sleep(Duration::from_millis(20));
+        assert_ne!(IsWindow(set_dlg), 0, "press alone must not close dialog");
+        send(scrim, WM_LBUTTONUP, 0, sc_lp);
+        wait_for("settings closed via scrim click", || {
+            IsWindow(set_dlg) == 0 && find_scrim().is_empty() && IsWindowEnabled(host) != 0
+        });
+
+        // 5) 窗口管理/快捷键/添加账号同样挂遮罩；按下后拖出遮罩释放不误关。
+        PostMessageW(host, WM_COMMAND, 114, 0);
+        let mut manage = null_mut();
+        let mut m_scrim = null_mut();
+        wait_for("manage with scrim", || {
+            manage = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+            let list = find_scrim();
+            if !manage.is_null() && IsWindowVisible(manage) != 0 && list.len() == 1 {
+                m_scrim = list[0];
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(GetWindow(m_scrim, GW_OWNER), host);
+        assert!(z_index(manage).unwrap() < z_index(m_scrim).unwrap());
+        assert!(z_index(m_scrim).unwrap() < z_index(host).unwrap());
+        let out_lp = (((-5i16 as u16) as isize) << 16) | ((-5i16 as u16) as isize);
+        send(m_scrim, WM_LBUTTONDOWN, 1, sc_lp);
+        send(m_scrim, WM_LBUTTONUP, 0, out_lp);
+        thread::sleep(Duration::from_millis(60));
+        assert_ne!(IsWindow(manage), 0, "release outside scrim must not close dialog");
+        send(manage, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+        wait_for("manage closed and scrim removed", || {
+            IsWindow(manage) == 0 && find_scrim().is_empty()
+        });
+
+        for (cmd, cls, title) in [
+            (102u32, w!("FocusWindow.Add"), w!("添加窗口")),
+            (115u32, w!("FocusWindow.Shortcuts"), w!("快捷键")),
+        ] {
+            PostMessageW(host, WM_COMMAND, cmd as usize, 0);
+            let mut dlg = null_mut();
+            wait_for("modal dialog with scrim", || {
+                dlg = FindWindowW(cls, title);
+                !dlg.is_null() && IsWindowVisible(dlg) != 0 && find_scrim().len() == 1
+            });
+            send(dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+            wait_for("modal dialog closed and scrim removed", || {
+                IsWindow(dlg) == 0 && find_scrim().is_empty()
+            });
+        }
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        assert!(GetParent(wx).is_null() && GetParent(q).is_null());
+        drop(wx_proc);
+        drop(qq_proc);
+        fs::remove_file(qq).unwrap();
+        let _ = fs::remove_file(config);
+        println!("PASS: scrim covers host, z-order, theme alpha sync, nested confirm guard, click-outside close");
+    });
+}
+
+#[test]
+fn rename_dialog_backfills_display_name_without_fixating() {
+    test_desktop("rename-fill", |exe, mock, label| unsafe {
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let _wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        let config = exe.with_extension("json");
+        fs::write(
+            &config,
+            r#"{"theme": 205, "auto_attach_authorized": false}"#,
+        )
+        .unwrap();
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("rename host ready", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 1
+        });
+        assert_eq!(item_name(host, 0), "微信 1");
+        send(host, WM_APP + 4, 0, 0);
+
+        let open_rename = || -> (HWND, HWND) {
+            PostMessageW(host, WM_COMMAND, 105, 0);
+            let mut dlg = null_mut();
+            let mut edit = null_mut();
+            wait_for("rename dialog", || {
+                dlg = FindWindowW(w!("FocusWindow.Rename"), w!("修改备注"));
+                if !dlg.is_null() && IsWindowVisible(dlg) != 0 {
+                    edit = GetDlgItem(dlg, 103);
+                }
+                !dlg.is_null() && IsWindowVisible(dlg) != 0 && !edit.is_null()
+            });
+            (dlg, edit)
+        };
+        let text_of = |w: HWND| -> String {
+            let mut buf = [0u16; 256];
+            let n = GetWindowTextW(w, buf.as_mut_ptr(), 256);
+            String::from_utf16_lossy(&buf[..n.max(0) as usize])
+        };
+
+        // 1) 无自定义备注：输入框默认回填展示名并全选，弹窗同样挂遮罩。
+        let (dlg, edit) = open_rename();
+        assert_eq!(text_of(edit), "微信 1");
+        frame(dlg, "rename_backfill_light");
+        let sel = send(edit, 0x00B0 /* EM_GETSEL */, 0, 0);
+        assert_eq!(sel & 0xffff, 0);
+        assert_eq!(sel >> 16, "微信 1".encode_utf16().count());
+        let scrim = FindWindowW(w!("FocusWindow.Scrim"), null());
+        assert!(!scrim.is_null() && IsWindowVisible(scrim) != 0);
+        assert_eq!(GetWindow(scrim, GW_OWNER), host);
+        assert_eq!(IsWindowEnabled(host), 0);
+        let dpi = GetDpiForWindow(dlg).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let lp = |x: i32, y: i32| (((px(y) as u16) as isize) << 16) | ((px(x) as u16) as isize);
+
+        // 主动清空后直接保存仍报错且弹窗不关闭。
+        send(edit, WM_SETTEXT, 0, w!("") as _);
+        send(dlg, WM_COMMAND, IDOK as usize, 0);
+        thread::sleep(Duration::from_millis(50));
+        assert_ne!(IsWindow(dlg), 0, "empty note must be rejected");
+        assert_ne!(IsWindowVisible(dlg), 0);
+
+        // 2) 恢复回填文字，仅改色调并点保存：不固化展示名，继续跟随默认编号。
+        send(edit, WM_SETTEXT, 0, w!("微信 1") as _);
+        send(dlg, WM_LBUTTONUP, 0, lp(109, 236)); // 第 3 个色调
+        send(dlg, WM_LBUTTONUP, 0, lp(330, 333)); // 保存
+        wait_for("rename closed without fixating note", || {
+            IsWindow(dlg) == 0
+                && FindWindowW(w!("FocusWindow.Scrim"), null()).is_null()
+                && IsWindowEnabled(host) != 0
+        });
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(
+            saved["order"][0][1], "",
+            "unchanged backfilled display name must not be fixated as note"
+        );
+        assert!(saved["notes"]
+            .as_object()
+            .map_or(true, |m| m.is_empty()));
+        assert!(!fs::read_to_string(&config).unwrap().contains("微信 1"));
+        assert_eq!(item_name(host, 0), "微信 1");
+
+        // 3) 再次打开仍回填展示名，改文字后正常校验并保存。
+        let (dlg, edit) = open_rename();
+        assert_eq!(text_of(edit), "微信 1");
+        send(edit, WM_SETTEXT, 0, w!("工作微信") as _);
+        send(dlg, WM_COMMAND, IDOK as usize, 0);
+        wait_for("custom note saved", || {
+            IsWindow(dlg) == 0
+                && item_name(host, 0) == "工作微信"
+                && fs::read_to_string(&config)
+                    .unwrap_or_default()
+                    .contains("工作微信")
+        });
+        assert!(FindWindowW(w!("FocusWindow.Scrim"), null()).is_null());
+
+        // 4) 已有自定义备注打开后确为当前备注；点击遮罩关闭不改动备注。
+        let (dlg, edit) = open_rename();
+        assert_eq!(text_of(edit), "工作微信");
+        let scrim = FindWindowW(w!("FocusWindow.Scrim"), null());
+        assert!(!scrim.is_null() && IsWindowVisible(scrim) != 0);
+        send(scrim, WM_LBUTTONDOWN, 1, lp(10, 10));
+        send(scrim, WM_LBUTTONUP, 0, lp(10, 10));
+        wait_for("rename closed via scrim click", || {
+            IsWindow(dlg) == 0
+                && FindWindowW(w!("FocusWindow.Scrim"), null()).is_null()
+                && IsWindowEnabled(host) != 0
+        });
+        assert_eq!(item_name(host, 0), "工作微信");
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(wx_proc);
+        let _ = fs::remove_file(config);
+        println!("PASS: rename dialog backfills display name, avoids fixating default name, preserves custom note");
+    });
+}

@@ -4120,6 +4120,7 @@ unsafe fn run_pending_modal(host: HWND) {
                 let tone = c.tone.unwrap_or_else(|| c.number.saturating_sub(1)) % ui::TONES.len();
                 (
                     c.note.clone(),
+                    c.name().to_owned(),
                     tone,
                     c.badge_mode,
                     c.account_avatar.is_some(),
@@ -4477,10 +4478,13 @@ unsafe fn run_pending_modal(host: HWND) {
             }
         }
         PendingModal::RenameAccount(cid) => {
-            if let Some((current_note, tone, mode, has_account_avatar, avatar_path)) = rename_init {
+            if let Some((current_note, display_name, tone, mode, has_account_avatar, avatar_path)) =
+                rename_init
+            {
                 if let Some(res) = desktop::rename(
                     host,
                     &current_note,
+                    &display_name,
                     tone,
                     mode,
                     has_account_avatar,
