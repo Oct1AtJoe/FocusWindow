@@ -68,6 +68,39 @@ fn next_fit_retry(current: u8, max: u8, need_retry: bool) -> Option<u8> {
     }
 }
 
+fn tray_dblclick_window_ms(sys_ms: u32) -> u64 {
+    sys_ms.clamp(250, 500) as u64
+}
+
+fn should_ignore_tray_click(
+    msg: u32,
+    now: Instant,
+    last_open: &mut Option<Instant>,
+    skip_next_up: &mut bool,
+    window_ms: u64,
+) -> bool {
+    match msg {
+        WM_LBUTTONDBLCLK => {
+            *skip_next_up = true;
+            true
+        }
+        WM_LBUTTONUP => {
+            if *skip_next_up {
+                *skip_next_up = false;
+                return true;
+            }
+            if last_open.is_some_and(|prev| {
+                now.saturating_duration_since(prev) < Duration::from_millis(window_ms)
+            }) {
+                return true;
+            }
+            *last_open = Some(now);
+            false
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeferredWork {
     SyncOnly,
@@ -217,6 +250,8 @@ struct App {
     settings: Settings,
     dark: bool,
     tray: bool,
+    last_tray_open: Option<Instant>,
+    skip_next_tray_up: bool,
     pulse: notify::Pulse,
     taskbar_badge: notify::TaskbarBadge,
     native_click: notify::NativeClick,
@@ -308,6 +343,8 @@ impl App {
             settings,
             dark,
             tray,
+            last_tray_open: None,
+            skip_next_tray_up: false,
             pulse,
             taskbar_badge,
             native_click: notify::NativeClick::default(),
@@ -3467,7 +3504,19 @@ impl App {
                 self.release();
             }
             desktop::TRAY => match lp as u32 {
-                WM_LBUTTONUP => self.open_from_tray(),
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    let window_ms = tray_dblclick_window_ms(GetDoubleClickTime());
+                    if should_ignore_tray_click(
+                        lp as u32,
+                        Instant::now(),
+                        &mut self.last_tray_open,
+                        &mut self.skip_next_tray_up,
+                        window_ms,
+                    ) {
+                        return Some(0);
+                    }
+                    self.open_from_tray();
+                }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     self.queue_modal(PendingModal::TrayMenu);
                 }
@@ -4780,6 +4829,77 @@ fn badge_sample_quiet_period_and_qq_parked_throttle() {
         after_quiet + Duration::from_millis(100),
         quiet,
         Some(after_quiet)
+    ));
+}
+
+#[test]
+fn tray_double_click_debounce_and_window_boundary() {
+    let t0 = Instant::now();
+    let win = tray_dblclick_window_ms(500);
+    assert_eq!(tray_dblclick_window_ms(0), 250);
+    assert_eq!(tray_dblclick_window_ms(120), 250);
+    assert_eq!(tray_dblclick_window_ms(380), 380);
+    assert_eq!(tray_dblclick_window_ms(900), 500);
+
+    // 真实 Win32 双击序列 UP -> DBLCLK -> UP：第 1 次 UP 放行，DBLCLK 与紧随的单次 UP 被忽略。
+    let mut last_open = None;
+    let mut skip_next_up = false;
+    assert!(!should_ignore_tray_click(
+        WM_LBUTTONUP,
+        t0,
+        &mut last_open,
+        &mut skip_next_up,
+        win
+    ));
+    assert!(should_ignore_tray_click(
+        WM_LBUTTONDBLCLK,
+        t0 + Duration::from_millis(60),
+        &mut last_open,
+        &mut skip_next_up,
+        win
+    ));
+    assert!(skip_next_up);
+    // 即使双击余振 UP 延迟超过时间窗，紧随 DBLCLK 的那一次 UP 仍被吞掉且复位标志。
+    assert!(should_ignore_tray_click(
+        WM_LBUTTONUP,
+        t0 + Duration::from_millis(win + 200),
+        &mut last_open,
+        &mut skip_next_up,
+        win
+    ));
+    assert!(!skip_next_up);
+    // 复位后的独立单击（已超时间窗）正常放行。
+    assert!(!should_ignore_tray_click(
+        WM_LBUTTONUP,
+        t0 + Duration::from_millis(win + 201),
+        &mut last_open,
+        &mut skip_next_up,
+        win
+    ));
+
+    // 时间窗内连发 UP -> UP：窗口边界前忽略，到达窗口边界放行。
+    let mut last_open = None;
+    let mut skip_next_up = false;
+    assert!(!should_ignore_tray_click(
+        WM_LBUTTONUP,
+        t0,
+        &mut last_open,
+        &mut skip_next_up,
+        win
+    ));
+    assert!(should_ignore_tray_click(
+        WM_LBUTTONUP,
+        t0 + Duration::from_millis(win - 1),
+        &mut last_open,
+        &mut skip_next_up,
+        win
+    ));
+    assert!(!should_ignore_tray_click(
+        WM_LBUTTONUP,
+        t0 + Duration::from_millis(win),
+        &mut last_open,
+        &mut skip_next_up,
+        win
     ));
 }
 

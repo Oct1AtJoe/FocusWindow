@@ -1014,11 +1014,20 @@ impl Client {
                         pack_screen_point(cr.left, cr.top),
                     );
                 }
+                let mut cr = RECT::default();
+                if GetClientRect(self.hwnd, &mut cr) != 0 && cr.right > 0 && cr.bottom > 0 {
+                    PostMessageW(
+                        self.hwnd,
+                        WM_SIZE,
+                        SIZE_RESTORED as usize,
+                        pack_size(cr.right, cr.bottom),
+                    );
+                }
                 RedrawWindow(
                     self.hwnd,
                     null(),
                     null_mut(),
-                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
                 );
             }
             if self.kind == Kind::Qq && IsWindowVisible(self.hwnd) != 0 {
@@ -2391,6 +2400,11 @@ unsafe fn is_active_embedded(host: HWND, pane: HWND, hwnd: HWND, pid: u32) -> bo
 
 fn pack_screen_point(x: i32, y: i32) -> isize {
     (((y as i16 as u16) as usize) << 16 | (x as i16 as u16) as usize) as isize
+}
+
+fn pack_size(w: i32, h: i32) -> isize {
+    (((h.clamp(0, u16::MAX as i32) as u16) as usize) << 16
+        | (w.clamp(0, u16::MAX as i32) as u16) as usize) as isize
 }
 
 fn is_wechat_chat_tab_name(name: &str) -> bool {

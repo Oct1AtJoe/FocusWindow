@@ -46,6 +46,7 @@ const MOCK_IME_DIAG: u32 = WM_APP + 15;
 const MOCK_CANCEL_COUNT: u32 = WM_APP + 16;
 const MOCK_DELAY_POS: u32 = WM_APP + 17;
 const MOCK_MIN_SIZE: u32 = WM_APP + 18;
+const MOCK_SIZE_INFO: u32 = WM_APP + 19;
 
 unsafe extern "system" fn mock_list_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     if m == WM_COMMAND {
@@ -267,6 +268,11 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             }
         }
         WM_SIZE => {
+            if wp as u32 == SIZE_RESTORED {
+                let cnt = (GetPropW(w, w!("MOW_SIZE_CNT")) as usize).saturating_add(1);
+                SetPropW(w, w!("MOW_SIZE_CNT"), cnt as HANDLE);
+                SetPropW(w, w!("MOW_SIZE_LP"), lp as HANDLE);
+            }
             if !GetPropW(w, w!("MOW_WATCH_SIZE")).is_null() && wp as u32 != SIZE_MINIMIZED {
                 let cw = (lp & 0xffff) as u16 as i32;
                 let ch = ((lp >> 16) & 0xffff) as u16 as i32;
@@ -276,6 +282,16 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             }
             DefWindowProcW(w, m, wp, lp)
         }
+        MOCK_SIZE_INFO => match wp {
+            0 => GetPropW(w, w!("MOW_SIZE_LP")) as isize,
+            1 => GetPropW(w, w!("MOW_SIZE_CNT")) as isize,
+            3 => {
+                RemovePropW(w, w!("MOW_SIZE_CNT"));
+                RemovePropW(w, w!("MOW_SIZE_LP"));
+                0
+            }
+            _ => 0,
+        },
         WM_WINDOWPOSCHANGING => {
             let delay_ms = GetPropW(w, w!("MOW_DELAY_POS_MS")) as u64;
             if delay_ms > 0 && (GetWindowLongW(w, GWL_STYLE) as u32 & WS_CHILD) != 0 {
@@ -1990,6 +2006,9 @@ fn mixed_desktop() {
             IsIconic(host) == 0 && in_host(host, second)
         });
         assert_eq!(pulse() & 1, 1);
+        thread::sleep(Duration::from_millis(
+            (GetDoubleClickTime().clamp(250, 500) + 80) as u64,
+        ));
         tray();
         assert!(in_host(host, wechat));
         assert_eq!(pulse() & 1, 0);
@@ -2196,6 +2215,9 @@ fn isolated_desktop() {
             wait_for("open newest hardware account", || {
                 in_host(host, first) && pulse() & 1 != 0
             });
+            thread::sleep(Duration::from_millis(
+                (GetDoubleClickTime().clamp(250, 500) + 80) as u64,
+            ));
             send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
             wait_for("open remaining software account", || {
                 in_host(host, second) && pulse() & 1 == 0
@@ -2697,6 +2719,9 @@ fn tray_click_focuses_unread_session() {
         wait_for("wechat pending unread", || {
             send(host, WM_APP + 7, 0, 0) & 1 != 0
         });
+        thread::sleep(Duration::from_millis(
+            (GetDoubleClickTime().clamp(250, 500) + 80) as u64,
+        ));
         send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
         wait_for("wechat focuses first normal unread session", || {
             in_host(host, wx) && send(wx, MOCK_LAST_SESSION, 0, 0) == 102
@@ -2711,6 +2736,9 @@ fn tray_click_focuses_unread_session() {
         wait_for("qq pending unread", || {
             send(host, WM_APP + 7, 0, 0) & 1 != 0
         });
+        thread::sleep(Duration::from_millis(
+            (GetDoubleClickTime().clamp(250, 500) + 80) as u64,
+        ));
         send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
         wait_for("qq focuses red-badge unread session", || {
             in_host(host, qq_w) && send(qq_w, MOCK_LAST_SESSION, 0, 0) == 202
@@ -4856,10 +4884,20 @@ fn issue1_3_stage1_defensive_lifecycle_and_focus() {
         // 6) 切回 QQ 并弹出（detach）：先发 WM_CANCELMODE、恢复独立顶层与真实坐标 WM_MOVE，并最终销毁 surface1。
         send(host, WM_APP + 4, qq_idx, 0);
         wait_for("QQ unparked before detach", || GetAncestor(q, GA_ROOT) == host);
+        let client_size = |w: HWND| -> (i32, i32) {
+            let mut cr = RECT::default();
+            GetClientRect(w, &mut cr);
+            (cr.right, cr.bottom)
+        };
+        let last_size = |w: HWND| -> (i32, i32) {
+            let lp = send(w, MOCK_SIZE_INFO, 0, 0);
+            ((lp & 0xffff) as u16 as i32, ((lp >> 16) & 0xffff) as u16 as i32)
+        };
         send(q, MOCK_CANCEL_COUNT, 1, 0);
         send(q, MOCK_MOVE_INFO, 3, 0);
+        send(q, MOCK_SIZE_INFO, 3, 0);
         send(host, WM_COMMAND, 108, 0); // ui::POP
-        wait_for("QQ detached with WM_CANCELMODE, real WM_MOVE, and destroyed surface1", || {
+        wait_for("QQ detached with WM_CANCELMODE, real WM_MOVE, WM_SIZE(SIZE_RESTORED), and destroyed surface1", || {
             GetParent(q).is_null()
                 && IsWindow(surface1) == 0
                 && IsWindowVisible(q) != 0
@@ -4867,6 +4905,8 @@ fn issue1_3_stage1_defensive_lifecycle_and_focus() {
                 && send(q, MOCK_CANCEL_COUNT, 0, 0) > 0
                 && send(q, MOCK_MOVE_INFO, 1, 0) > 0
                 && last_move(q) == client_origin(q)
+                && send(q, MOCK_SIZE_INFO, 1, 0) > 0
+                && last_size(q) == client_size(q)
         });
 
         send(q, MOCK_SUB_RENDER, 0, 0);
@@ -5290,5 +5330,116 @@ fn grayscale_placeholder_avatar_refreshes_automatically() {
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
         drop(b);
         let _ = fs::remove_file(exe.with_extension("json"));
+    });
+}
+
+#[test]
+fn tray_double_click_debounce_and_detach_refresh() {
+    test_desktop("tray-debounce-detach", |exe, mock, label| unsafe {
+        let wx1_proc = spawn(mock, "--exact mock_window", label);
+        let wx2_proc = spawn(mock, "--exact mock_window", label);
+        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
+        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
+        let orig_wx1 = rect(wx1);
+        let orig_wx2 = rect(wx2);
+        send(wx1, MOCK_SESSIONS, 1, 0);
+        send(wx2, MOCK_SESSIONS, 1, 0);
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("two wechat discovered", || list_count(host) == 2);
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("both attached", || {
+            GetAncestor(wx1, GA_ROOT) == host && GetAncestor(wx2, GA_ROOT) == host
+        });
+        let (wx_a, wx_b) = if in_host(host, wx1) {
+            (wx2, wx1)
+        } else {
+            (wx1, wx2)
+        };
+        let orig_b = if wx_b == wx2 { orig_wx2 } else { orig_wx1 };
+        let pulse = || send(host, WM_APP + 7, 0, 0);
+
+        // 1) A 未读 3 > B 未读 2：真实双击序列 UP -> DBLCLK -> UP 与窗内重复 UP 仅触发 1 次 open_from_tray。
+        send(wx_a, MOCK_LAST_SESSION, 1, 0);
+        send(wx_b, MOCK_LAST_SESSION, 1, 0);
+        send(wx_a, WM_SETTEXT, 0, w!("微信 (3)") as _);
+        send(wx_b, WM_SETTEXT, 0, w!("微信 (2)") as _);
+        wait_for("both unread recognized", || (pulse() >> 8) == 5 && (pulse() & 1) != 0);
+
+        let wait_ms = GetDoubleClickTime().clamp(250, 500) as u64;
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        send(host, WM_APP + 1, 1, WM_LBUTTONDBLCLK as _);
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        thread::sleep(Duration::from_millis(40));
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("first tray open focuses wx_a 102 without bounce to wx_b", || {
+            in_host(host, wx_a) && send(wx_a, MOCK_LAST_SESSION, 0, 0) == 102
+        });
+        thread::sleep(Duration::from_millis(120));
+        assert!(in_host(host, wx_a), "debounced clicks must stay on wx_a");
+        assert_eq!(
+            send(wx_b, MOCK_LAST_SESSION, 0, 0),
+            0,
+            "debounced clicks must not open wx_b"
+        );
+        assert_ne!(pulse() & 1, 0, "wx_b unread pulse must remain pending");
+
+        // 超过双击时间窗后的独立 UP 正常触发第 2 次 open_from_tray，打开 wx_b 并定位 102。
+        thread::sleep(Duration::from_millis(wait_ms + 80));
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("post-window tray click opens wx_b 102", || {
+            in_host(host, wx_b)
+                && send(wx_b, MOCK_LAST_SESSION, 0, 0) == 102
+                && (pulse() & 1) == 0
+        });
+
+        // 2) detach() 释放可见非最小化窗口后，必须收到真实坐标 WM_MOVE 与正确宽高 WM_SIZE(SIZE_RESTORED)，且尺寸不抖动。
+        let client_origin = |w: HWND| -> (i32, i32) {
+            let mut pt = POINT::default();
+            ClientToScreen(w, &mut pt);
+            (pt.x, pt.y)
+        };
+        let last_move = |w: HWND| -> (i32, i32) {
+            let lp = send(w, MOCK_MOVE_INFO, 0, 0);
+            ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32)
+        };
+        let client_size = |w: HWND| -> (i32, i32) {
+            let mut cr = RECT::default();
+            GetClientRect(w, &mut cr);
+            (cr.right, cr.bottom)
+        };
+        let last_size = |w: HWND| -> (i32, i32) {
+            let lp = send(w, MOCK_SIZE_INFO, 0, 0);
+            ((lp & 0xffff) as u16 as i32, ((lp >> 16) & 0xffff) as u16 as i32)
+        };
+        send(wx_b, MOCK_MOVE_INFO, 3, 0);
+        send(wx_b, MOCK_SIZE_INFO, 3, 0);
+        send(host, WM_COMMAND, 108, 0); // ui::POP
+        wait_for("wx_b detached with real WM_MOVE and WM_SIZE(SIZE_RESTORED)", || {
+            GetParent(wx_b).is_null()
+                && IsWindowVisible(wx_b) != 0
+                && IsIconic(wx_b) == 0
+                && send(wx_b, MOCK_MOVE_INFO, 1, 0) > 0
+                && last_move(wx_b) == client_origin(wx_b)
+                && send(wx_b, MOCK_SIZE_INFO, 1, 0) > 0
+                && last_size(wx_b) == client_size(wx_b)
+        });
+        let detached_r = rect(wx_b);
+        assert_eq!(
+            (
+                detached_r.right - detached_r.left,
+                detached_r.bottom - detached_r.top
+            ),
+            (orig_b.right - orig_b.left, orig_b.bottom - orig_b.top),
+            "detach must preserve exact window size"
+        );
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(wx1_proc);
+        drop(wx2_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: tray double-click debounce preserves focus_unread and detach sends WM_MOVE + WM_SIZE(SIZE_RESTORED)");
     });
 }
