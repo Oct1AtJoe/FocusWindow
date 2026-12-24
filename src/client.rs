@@ -136,6 +136,91 @@ const WECHAT_CLOSE_BTN_H_DIP: i32 = 40;
 const OVERLAY_CLASS: *const u16 = w!("FocusWindow.CloseOverlay");
 const OVERLAY_HOST_PROP: *const u16 = w!("FocusWindow.CloseOverlayHost");
 const OVERLAY_LAYERED_PROP: *const u16 = w!("FocusWindow.CloseOverlayLayered");
+const EDGE_OVERLAY_CLASS: *const u16 = w!("FocusWindow.EdgeOverlay");
+const EDGE_BORDER_DIP: i32 = 6;
+const EDGE_CORNER_DIP: i32 = 12;
+
+// 嵌入区覆盖宿主上/右/下外边缘与右上、右下角；左侧是宿主侧栏，不设缩放条带。
+fn edge_resize_code(x: i32, y: i32, width: i32, height: i32, dpi: i32) -> Option<usize> {
+    if x < 0 || y < 0 || x >= width || y >= height || width <= 0 || height <= 0 {
+        return None;
+    }
+    let border = ui::scale(EDGE_BORDER_DIP, dpi).max(EDGE_BORDER_DIP);
+    let corner = ui::scale(EDGE_CORNER_DIP, dpi).max(EDGE_CORNER_DIP);
+    let top = y < border;
+    let bottom = y >= height - border;
+    let right = x >= width - border;
+    if top && x >= width - corner {
+        return Some(HTTOPRIGHT as usize);
+    }
+    if bottom && x >= width - corner {
+        return Some(HTBOTTOMRIGHT as usize);
+    }
+    if right && y < corner {
+        return Some(HTTOPRIGHT as usize);
+    }
+    if right && y >= height - corner {
+        return Some(HTBOTTOMRIGHT as usize);
+    }
+    if top {
+        return Some(HTTOP as usize);
+    }
+    if bottom {
+        return Some(HTBOTTOM as usize);
+    }
+    if right {
+        return Some(HTRIGHT as usize);
+    }
+    None
+}
+
+fn edge_resize_cursor(ht: u32) -> Option<*const u16> {
+    match ht {
+        HTLEFT | HTRIGHT => Some(IDC_SIZEWE),
+        HTTOP | HTBOTTOM => Some(IDC_SIZENS),
+        HTTOPLEFT | HTBOTTOMRIGHT => Some(IDC_SIZENWSE),
+        HTTOPRIGHT | HTBOTTOMLEFT => Some(IDC_SIZENESW),
+        _ => None,
+    }
+}
+
+unsafe fn edge_overlay_ht(w: HWND, lp: isize) -> Option<usize> {
+    let pane = GetParent(w);
+    if pane.is_null() {
+        return None;
+    }
+    let host = GetParent(pane);
+    if host.is_null() || IsZoomed(host) != 0 {
+        return None;
+    }
+    let mut pt = POINT {
+        x: (lp & 0xffff) as i16 as i32,
+        y: ((lp >> 16) & 0xffff) as i16 as i32,
+    };
+    if ScreenToClient(pane, &mut pt) == 0 {
+        return None;
+    }
+    let mut cr = RECT::default();
+    if GetClientRect(pane, &mut cr) == 0 {
+        return None;
+    }
+    let dpi = GetDpiForWindow(pane).max(96) as i32;
+    edge_resize_code(pt.x, pt.y, cr.right, cr.bottom, dpi)
+}
+
+unsafe fn edge_overlay_nclbuttondown(w: HWND, wp: usize, lp: isize) -> Option<isize> {
+    if edge_resize_cursor(wp as u32).is_none() {
+        return None;
+    }
+    let pane = GetParent(w);
+    let host = GetParent(pane);
+    if host.is_null() || IsWindow(host) == 0 {
+        return None;
+    }
+    // 走宿主原生 DefWindowProc 缩放循环，保留系统尺寸约束与贴边行为。
+    SendMessageW(host, WM_NCLBUTTONDOWN, wp, lp);
+    Some(0)
+}
 
 unsafe fn paint_close_overlay_fallback(w: HWND, dc: HDC) {
     let dark = PANE_DARK.load(Ordering::Relaxed);
@@ -172,7 +257,20 @@ unsafe extern "system" fn close_overlay_proc(w: HWND, m: u32, wp: usize, lp: isi
             0
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
-        WM_NCHITTEST => HTCLIENT as isize,
+        WM_NCHITTEST => edge_overlay_ht(w, lp).unwrap_or(HTCLIENT as usize) as isize,
+        WM_SETCURSOR => {
+            if let Some(cursor) = edge_resize_cursor((lp & 0xffff) as u32) {
+                SetCursor(LoadCursorW(null_mut(), cursor));
+                return 1;
+            }
+            DefWindowProcW(w, m, wp, lp)
+        }
+        WM_NCLBUTTONDOWN => {
+            if let Some(res) = edge_overlay_nclbuttondown(w, wp, lp) {
+                return res;
+            }
+            DefWindowProcW(w, m, wp, lp)
+        }
         WM_LBUTTONUP => {
             // 命中微信自带 × 区域：仅通知宿主自身收至 Focus 托盘，绝不把点击透传给微信。
             let host = GetPropW(w, OVERLAY_HOST_PROP) as HWND;
@@ -189,6 +287,85 @@ unsafe extern "system" fn close_overlay_proc(w: HWND, m: u32, wp: usize, lp: isi
         | WM_MBUTTONUP => 0,
         _ => DefWindowProcW(w, m, wp, lp),
     }
+}
+
+unsafe extern "system" fn edge_overlay_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    match m {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            BeginPaint(w, &mut ps);
+            EndPaint(w, &ps);
+            0
+        }
+        WM_PRINTCLIENT | WM_PRINT => 0,
+        WM_NCHITTEST => edge_overlay_ht(w, lp).unwrap_or(HTCLIENT as usize) as isize,
+        WM_SETCURSOR => {
+            if let Some(cursor) = edge_resize_cursor((lp & 0xffff) as u32) {
+                SetCursor(LoadCursorW(null_mut(), cursor));
+                return 1;
+            }
+            DefWindowProcW(w, m, wp, lp)
+        }
+        WM_NCLBUTTONDOWN => {
+            if let Some(res) = edge_overlay_nclbuttondown(w, wp, lp) {
+                return res;
+            }
+            DefWindowProcW(w, m, wp, lp)
+        }
+        _ => DefWindowProcW(w, m, wp, lp),
+    }
+}
+
+unsafe fn ensure_edge_overlay_class() -> *const u16 {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        let wc = WNDCLASSW {
+            hInstance: GetModuleHandleW(null()),
+            lpfnWndProc: Some(edge_overlay_proc),
+            lpszClassName: EDGE_OVERLAY_CLASS,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+    });
+    EDGE_OVERLAY_CLASS
+}
+
+unsafe fn create_edge_overlay(pane: HWND) -> HWND {
+    let class = ensure_edge_overlay_class();
+    let inst = GetModuleHandleW(null());
+    let mut overlay = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        class,
+        null(),
+        WS_CHILD | WS_CLIPSIBLINGS,
+        0,
+        0,
+        1,
+        1,
+        pane,
+        null_mut(),
+        inst,
+        null(),
+    );
+    if !overlay.is_null() && SetLayeredWindowAttributes(overlay, 0, 1, LWA_ALPHA) == 0 {
+        DestroyWindow(overlay);
+        overlay = null_mut();
+    }
+    // 应用 manifest 声明 Windows 10/11 supportedOS 后 layered 子窗可用；
+    // 若仍不可用则不创建普通子窗，避免遮挡客户端像素形成灰/黑边（此时仅缺少边缘缩放热区）。
+    if !overlay.is_null() {
+        SetWindowPos(
+            overlay,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+    overlay
 }
 
 unsafe fn ensure_overlay_class() -> *const u16 {
@@ -251,20 +428,28 @@ unsafe fn create_close_overlay(pane: HWND, host: HWND) -> HWND {
     overlay
 }
 
-unsafe fn find_close_overlay(pane: HWND) -> HWND {
+unsafe fn find_child_class(pane: HWND, wanted: &str) -> HWND {
     let mut child = GetWindow(pane, GW_CHILD);
     while !child.is_null() {
         let mut class = [0u16; 64];
         let n = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32);
         if n > 0 {
             let name = String::from_utf16_lossy(&class[..n as usize]);
-            if name == "FocusWindow.CloseOverlay" {
+            if name == wanted {
                 return child;
             }
         }
         child = GetWindow(child, GW_HWNDNEXT);
     }
     null_mut()
+}
+
+unsafe fn find_close_overlay(pane: HWND) -> HWND {
+    find_child_class(pane, "FocusWindow.CloseOverlay")
+}
+
+unsafe fn find_edge_overlay(pane: HWND) -> HWND {
+    find_child_class(pane, "FocusWindow.EdgeOverlay")
 }
 
 // 取 pane 下真正的客户端子窗（跳过关闭覆盖窗），供点击聚焦判断使用。
@@ -275,7 +460,7 @@ unsafe fn pane_client_child(pane: HWND) -> HWND {
         let n = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32);
         if n > 0 {
             let name = String::from_utf16_lossy(&class[..n as usize]);
-            if name != "FocusWindow.CloseOverlay" {
+            if name != "FocusWindow.CloseOverlay" && name != "FocusWindow.EdgeOverlay" {
                 return child;
             }
         }
@@ -285,23 +470,34 @@ unsafe fn pane_client_child(pane: HWND) -> HWND {
 }
 
 unsafe fn overlay_hit_click(pane: HWND, lp: isize) -> bool {
+    let px = (lp & 0xffff) as i16 as i32;
+    let py = ((lp >> 16) & 0xffff) as i16 as i32;
     let overlay = find_close_overlay(pane);
-    if overlay.is_null() || IsWindowVisible(overlay) == 0 {
+    if !overlay.is_null() && IsWindowVisible(overlay) != 0 {
+        let mut pt = POINT { x: px, y: py };
+        if ClientToScreen(pane, &mut pt) != 0 {
+            let mut r = RECT::default();
+            if GetWindowRect(overlay, &mut r) != 0
+                && pt.x >= r.left
+                && pt.x < r.right
+                && pt.y >= r.top
+                && pt.y < r.bottom
+            {
+                return true;
+            }
+        }
+    }
+    // 边缘缩放覆盖层命中同样不触发 pane 聚焦/PANE_CLICK。
+    let edge = find_edge_overlay(pane);
+    if edge.is_null() || IsWindowVisible(edge) == 0 {
         return false;
     }
-    let mut pt = POINT {
-        x: (lp & 0xffff) as i16 as i32,
-        y: ((lp >> 16) & 0xffff) as i16 as i32,
-    };
-    if ClientToScreen(pane, &mut pt) == 0 {
+    let mut cr = RECT::default();
+    if GetClientRect(pane, &mut cr) == 0 {
         return false;
     }
-    let mut r = RECT::default();
-    GetWindowRect(overlay, &mut r) != 0
-        && pt.x >= r.left
-        && pt.x < r.right
-        && pt.y >= r.top
-        && pt.y < r.bottom
+    let dpi = GetDpiForWindow(pane).max(96) as i32;
+    edge_resize_code(px, py, cr.right, cr.bottom, dpi).is_some()
 }
 
 unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
@@ -495,6 +691,7 @@ pub struct Embedded {
     pub pane: HWND,
     pub surface: HWND,
     pub overlay: HWND,
+    pub edge_overlay: HWND,
     pub parked: bool,
     pub hidden_by_close: bool,
     pub last_badge_sample: Option<Instant>,
@@ -1037,6 +1234,7 @@ impl Client {
             pane,
             surface: null_mut(),
             overlay: null_mut(),
+            edge_overlay: null_mut(),
             parked: false,
             hidden_by_close: false,
             last_badge_sample: None,
@@ -1147,6 +1345,7 @@ impl Client {
                     SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
                 saved.attached_at = GetTickCount64();
+                saved.edge_overlay = create_edge_overlay(pane);
                 if self.kind == Kind::WeChat {
                     saved.overlay = create_close_overlay(pane, host);
                 }
@@ -1689,9 +1888,11 @@ impl Client {
         let Some(e) = &self.embedded else { return };
         if e.hidden_by_close || self.parked() || !self.valid() {
             self.sync_close_overlay(false);
+            self.sync_edge_overlay(false, false);
             return;
         }
         if resizing && !active {
+            self.sync_edge_overlay(false, false);
             return;
         }
         let (width, height) = (area.right - area.left, area.bottom - area.top);
@@ -1711,9 +1912,10 @@ impl Client {
                 );
             }
             self.sync_close_overlay(false);
+            self.sync_edge_overlay(false, false);
             return;
         }
-        // 缩放期间不改 Z-order 且不发跨进程 SetWindowPos，松手后再一次性异步贴合，彻底防止 AB-BA 死锁。
+        // 缩放期间不改 Z-order；子窗贴合始终使用 SWP_ASYNCWINDOWPOS 异步投递，拖拽中跟手且不阻塞宿主。
         let z_flags = if reorder && !resizing {
             SWP_NOACTIVATE | SWP_NOCOPYBITS
         } else {
@@ -1733,10 +1935,94 @@ impl Client {
             height,
             z_flags | show_flag,
         );
-        if !resizing {
-            self.fit_child();
-        }
+        self.sync_edge_overlay(active, visible);
+        self.fit_child();
         self.sync_close_overlay(true);
+    }
+    // 嵌入区边缘缩放覆盖层：覆盖宿主上/右/下外边缘 6 DIP 环（含右上/右下角 12 DIP 识别），
+    // 位于微信关闭覆盖窗之下、客户端之上，仅当前活动客户端可见且宿主非最大化时显示。
+    unsafe fn sync_edge_overlay(&self, active: bool, visible: bool) {
+        let Some(e) = &self.embedded else { return };
+        if e.edge_overlay.is_null() || IsWindow(e.edge_overlay) == 0 {
+            return;
+        }
+        let host = GetAncestor(e.pane, GA_ROOT);
+        let show = active
+            && visible
+            && !e.parked
+            && !e.hidden_by_close
+            && self.valid()
+            && IsWindowVisible(e.pane) != 0
+            && !host.is_null()
+            && IsWindowVisible(host) != 0
+            && IsIconic(host) == 0
+            && IsZoomed(host) == 0;
+        if !show {
+            if IsWindowVisible(e.edge_overlay) != 0 {
+                SetWindowPos(
+                    e.edge_overlay,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            return;
+        }
+        let mut cr = RECT::default();
+        if GetClientRect(e.pane, &mut cr) == 0 || cr.right <= 0 || cr.bottom <= 0 {
+            if IsWindowVisible(e.edge_overlay) != 0 {
+                ShowWindow(e.edge_overlay, SW_HIDE);
+            }
+            return;
+        }
+        let dpi = GetDpiForWindow(e.pane).max(96) as i32;
+        let border = ui::scale(EDGE_BORDER_DIP, dpi).max(EDGE_BORDER_DIP);
+        if cr.right <= border * 2 || cr.bottom <= border * 2 {
+            if IsWindowVisible(e.edge_overlay) != 0 {
+                ShowWindow(e.edge_overlay, SW_HIDE);
+            }
+            return;
+        }
+        let outer = CreateRectRgn(0, 0, cr.right, cr.bottom);
+        if outer.is_null() {
+            if IsWindowVisible(e.edge_overlay) != 0 {
+                ShowWindow(e.edge_overlay, SW_HIDE);
+            }
+            return;
+        }
+        let inner = CreateRectRgn(0, border, cr.right - border, cr.bottom - border);
+        if inner.is_null() || CombineRgn(outer, outer, inner, RGN_DIFF) == 0 {
+            if !inner.is_null() {
+                DeleteObject(inner);
+            }
+            DeleteObject(outer);
+            if IsWindowVisible(e.edge_overlay) != 0 {
+                ShowWindow(e.edge_overlay, SW_HIDE);
+            }
+            return;
+        }
+        DeleteObject(inner);
+        if SetWindowRgn(e.edge_overlay, outer, 0) == 0 {
+            DeleteObject(outer);
+            if IsWindowVisible(e.edge_overlay) != 0 {
+                ShowWindow(e.edge_overlay, SW_HIDE);
+            }
+            return;
+        }
+        // 客户端可能原生把自身提升到兄弟顶层；每次布局恢复边缘层在客户窗之上，
+        // 微信关闭层随后由 sync_close_overlay 置顶，保持 关闭层 > 边缘层 > 客户窗。
+        SetWindowPos(
+            e.edge_overlay,
+            HWND_TOP,
+            0,
+            0,
+            cr.right,
+            cr.bottom,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
     }
     // 微信关闭覆盖窗：贴在 pane 客户区右上角 × 区域之上，只在宿主可见、当前窗口未停靠时显示。
     unsafe fn sync_close_overlay(&self, visible: bool) {
@@ -3935,4 +4221,76 @@ fn restore_placement_reveals_minimized_only_when_requested() {
         restore_placement(make(SW_SHOWMAXIMIZED, 0), true).showCmd,
         SW_SHOWMAXIMIZED as u32
     );
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    #[test]
+    fn edge_resize_code_scales_with_dpi() {
+        for dpi in [96, 120, 144, 192] {
+            let (w, h) = (800, 600);
+            let border = ui::scale(EDGE_BORDER_DIP, dpi).max(EDGE_BORDER_DIP);
+            let corner = ui::scale(EDGE_CORNER_DIP, dpi).max(EDGE_CORNER_DIP);
+            // 无左侧条带、正文内部不拦截
+            assert_eq!(edge_resize_code(0, h / 2, w, h, dpi), None);
+            assert_eq!(edge_resize_code(2, h / 2, w, h, dpi), None);
+            assert_eq!(edge_resize_code(w / 2, h / 2, w, h, dpi), None);
+            // 右侧条带按 DPI 缩放
+            assert_eq!(
+                edge_resize_code(w - border, h / 2, w, h, dpi),
+                Some(HTRIGHT as usize)
+            );
+            assert_eq!(edge_resize_code(w - border - 1, h / 2, w, h, dpi), None);
+            // 顶部条带：嵌入区左上角是宿主顶部中间，不是宿主左上角
+            assert_eq!(edge_resize_code(0, 0, w, h, dpi), Some(HTTOP as usize));
+            assert_eq!(
+                edge_resize_code(w / 2, border - 1, w, h, dpi),
+                Some(HTTOP as usize)
+            );
+            assert_eq!(edge_resize_code(w / 2, border, w, h, dpi), None);
+            // 底部条带
+            assert_eq!(
+                edge_resize_code(w / 2, h - border, w, h, dpi),
+                Some(HTBOTTOM as usize)
+            );
+            assert_eq!(edge_resize_code(w / 2, h - border - 1, w, h, dpi), None);
+            // 右上/右下角沿边 12 DIP 随 DPI 缩放
+            assert_eq!(
+                edge_resize_code(w - corner, border - 1, w, h, dpi),
+                Some(HTTOPRIGHT as usize)
+            );
+            assert_eq!(
+                edge_resize_code(w - corner - 1, border - 1, w, h, dpi),
+                Some(HTTOP as usize)
+            );
+            assert_eq!(
+                edge_resize_code(w - border, corner - 1, w, h, dpi),
+                Some(HTTOPRIGHT as usize)
+            );
+            assert_eq!(
+                edge_resize_code(w - border, corner, w, h, dpi),
+                Some(HTRIGHT as usize)
+            );
+            assert_eq!(
+                edge_resize_code(w - corner, h - border, w, h, dpi),
+                Some(HTBOTTOMRIGHT as usize)
+            );
+            assert_eq!(
+                edge_resize_code(w - corner - 1, h - border, w, h, dpi),
+                Some(HTBOTTOM as usize)
+            );
+            assert_eq!(
+                edge_resize_code(w - border, h - corner, w, h, dpi),
+                Some(HTBOTTOMRIGHT as usize)
+            );
+            assert_eq!(
+                edge_resize_code(w - border, h - corner - 1, w, h, dpi),
+                Some(HTRIGHT as usize)
+            );
+            assert_eq!(edge_resize_code(-1, 0, w, h, dpi), None);
+            assert_eq!(edge_resize_code(w, 0, w, h, dpi), None);
+        }
+    }
 }

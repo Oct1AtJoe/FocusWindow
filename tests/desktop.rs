@@ -53,12 +53,23 @@ const MOCK_VIS_STATS: u32 = WM_APP + 22;
 const MOCK_BLOCK_PRINT: u32 = WM_APP + 23;
 
 unsafe fn maybe_block_print(root: HWND) {
-    if root.is_null() || GetPropW(root, w!("MOW_BLOCK_PRINT")) as usize == 0 {
+    let mode = GetPropW(root, w!("MOW_BLOCK_PRINT")) as usize;
+    if root.is_null() || mode == 0 {
         return;
     }
     RemovePropW(root, w!("MOW_BLOCK_PRINT"));
-    ShowWindow(root, SW_HIDE);
-    NotifyWinEvent(EVENT_OBJECT_HIDE, root, OBJID_WINDOW, 0);
+    // 进入阻塞时通知测试（可选命名事件），用于确认 PrintWindow 确实在途。
+    let entered_name = utf(&format!("Local\\FocusWindowPrintEntered_{:x}", root as usize));
+    let entered = OpenEventW(0x0002 /* EVENT_MODIFY_STATE */, 0, entered_name.as_ptr());
+    if !entered.is_null() {
+        SetEvent(entered);
+        CloseHandle(entered);
+    }
+    // wp=2 静默阻塞：不隐藏窗口、不通知宿主，仅让子窗 UI 线程停在 PrintWindow 内。
+    if mode != 2 {
+        ShowWindow(root, SW_HIDE);
+        NotifyWinEvent(EVENT_OBJECT_HIDE, root, OBJID_WINDOW, 0);
+    }
     let name = utf(&format!("Local\\FocusWindowPrintHold_{:x}", root as usize));
     let ev = OpenEventW(0x0010_0000 /* SYNCHRONIZE */, 0, name.as_ptr());
     if !ev.is_null() {
@@ -5345,9 +5356,12 @@ fn wm_close_hide_guards_transient_focus_bounce_and_allows_later_wake() {
             active_idx(host) == idx2 as isize && in_host(host, wx2)
         });
 
-        // 触发真实宿主 WM_CLOSE 藏至托盘。
+        // 触发真实宿主 WM_CLOSE 藏至托盘（与微信 × 覆盖窗一致走 PostMessage 路径）。
         let hide_at = Instant::now();
-        send(host, WM_CLOSE, 0, 0);
+        PostMessageW(host, WM_CLOSE, 0, 0);
+        wait_for("WM_CLOSE with live tray hides host to tray", || {
+            IsWindowVisible(host) == 0
+        });
         assert_eq!(
             IsWindowVisible(host),
             0,
@@ -6963,5 +6977,851 @@ fn wechat_close_overlay_print_block_keeps_siblings_unblocked() {
         drop(wx2_proc);
         let _ = fs::remove_file(exe.with_extension("json"));
         println!("PASS: print-blocked WeChat close keeps overlay usable, host hides/restores without blocking, sibling switches/pops, wx1 recovers interactive");
+    });
+}
+
+unsafe fn class_of(w: HWND) -> String {
+    let mut b = [0u16; 64];
+    let n = GetClassNameW(w, b.as_mut_ptr(), 64);
+    String::from_utf16_lossy(&b[..n.max(0) as usize])
+}
+
+unsafe fn edge_overlay_of(pane: HWND) -> HWND {
+    FindWindowExW(pane, null_mut(), w!("FocusWindow.EdgeOverlay"), null())
+}
+
+unsafe fn screen_hit(x: i32, y: i32) -> (HWND, usize, String) {
+    let w = WindowFromPoint(POINT { x, y });
+    assert!(!w.is_null(), "WindowFromPoint returned null at ({x},{y})");
+    let lp = (((y as u16) as isize) << 16) | ((x as u16) as isize);
+    let ht = send(w, WM_NCHITTEST, 0, lp);
+    (w, ht, class_of(w))
+}
+
+// 合成边缘拖拽：先向真实命中窗口投递 WM_NCLBUTTONDOWN，待宿主线程进入原生 sizing 循环
+// （GUITHREADINFO.flags 含 GUI_INMOVESIZE）后再投递移动/抬起，匹配系统输入时序。
+unsafe fn post_synthetic_edge_drag(host: HWND, hitw: HWND, ht: usize, lp: isize, mv: isize) {
+    PostMessageW(hitw, WM_NCLBUTTONDOWN, ht, lp);
+    let host_tid = GetWindowThreadProcessId(host, null_mut());
+    let enter_end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as _,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(host_tid, &mut gui) != 0 && gui.flags & 0x2 != 0 {
+            break;
+        }
+        if Instant::now() >= enter_end {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    PostMessageW(host, WM_MOUSEMOVE, 0x0001usize, mv);
+    thread::sleep(Duration::from_millis(70));
+    PostMessageW(host, WM_LBUTTONUP, 0, mv);
+}
+
+unsafe fn same_rect(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+unsafe fn pane_fills_host(host: HWND, pane: HWND, side_px: i32) -> bool {
+    let mut cr = RECT::default();
+    if GetClientRect(host, &mut cr) == 0 {
+        return false;
+    }
+    let p = client_box(host, pane);
+    p.left == side_px && p.top == 0 && p.right == cr.right && p.bottom == cr.bottom
+}
+
+// 隔离桌面 mock 客户区为纯白；同步刷新 mock 重绘后，在同一帧检查嵌入区内部与上/右/下环形边缘
+// 未被覆盖层遮挡成灰/黑边。颜色判据保持严格纯白，仅限时等待 mock 绘制就绪。
+unsafe fn assert_edge_ring_shows_client_white(host: HWND, client: HWND, side: i32, label: &str) {
+    let end = Instant::now() + Duration::from_secs(3);
+    loop {
+        let _ = InvalidateRect(client, null(), 0);
+        let _ = UpdateWindow(client);
+        let (cw, ch, pixels) = capture_client(host);
+        let at = |x: i32, y: i32| -> u32 {
+            pixels[(y.clamp(0, ch - 1) * cw + x.clamp(0, cw - 1)) as usize]
+        };
+        let mid_x = side + (cw - side) / 2;
+        let mid_y = ch / 2;
+        let ring = [
+            ("top", mid_x, 2),
+            ("top_left_embed", side + 20, 2),
+            ("right", cw - 2, mid_y),
+            ("bottom", mid_x, ch - 2),
+            ("bottom_left_embed", side + 20, ch - 2),
+        ];
+        if near_rgb(at(mid_x, mid_y), 0xFFFFFF, 8)
+            && ring
+                .iter()
+                .all(|&(_, x, y)| near_rgb(at(x, y), 0xFFFFFF, 8))
+        {
+            return;
+        }
+        if Instant::now() >= end {
+            let hex = |x: i32, y: i32| -> String {
+                let [b, g, r, _] = at(x, y).to_le_bytes();
+                format!("#{r:02x}{g:02x}{b:02x}")
+            };
+            let details: Vec<String> = ring
+                .iter()
+                .map(|&(name, x, y)| format!("{name}={}", hex(x, y)))
+                .collect();
+            panic!(
+                "{label}: expected white mock client across embed interior/ring in same frame: interior={} {}",
+                hex(mid_x, mid_y),
+                details.join(" ")
+            );
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+// 客户端客户区（而非含 NC 黑边的窗口矩形）必须与容器客户区严丝合缝。
+unsafe fn client_fills_pane(child: HWND, pane: HWND) -> bool {
+    let mut cr = RECT::default();
+    let mut origin = POINT::default();
+    let mut pr = RECT::default();
+    let mut porigin = POINT::default();
+    if GetClientRect(child, &mut cr) == 0
+        || ClientToScreen(child, &mut origin) == 0
+        || GetClientRect(pane, &mut pr) == 0
+        || ClientToScreen(pane, &mut porigin) == 0
+    {
+        return false;
+    }
+    origin.x == porigin.x
+        && origin.y == porigin.y
+        && cr.right == pr.right
+        && cr.bottom == pr.bottom
+}
+
+#[test]
+fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
+    test_desktop("embed-edge", |exe, mock, label| unsafe {
+        let (tray_wnd, tray_thread) = spawn_mock_tray(GetThreadDesktop(GetCurrentThreadId()));
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        write_auto_attach_disabled(exe);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("edge test discovered wx", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 1
+        });
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("edge test attached wx", || {
+            GetAncestor(wx, GA_ROOT) == host && in_host(host, wx)
+        });
+        let pane = GetParent(wx);
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let side = px(216);
+        let mut edge = null_mut();
+        let mut close_ov = null_mut();
+        wait_for("edge and close overlays ready", || {
+            edge = edge_overlay_of(pane);
+            close_ov = find_overlay(pane);
+            !edge.is_null() && IsWindowVisible(edge) != 0 && !close_ov.is_null()
+        });
+        // 关闭覆盖窗仍保持 pane 顶层（在微信之上），边缘覆盖层位于其下。
+        assert_eq!(GetWindow(pane, GW_CHILD), close_ov);
+        assert_eq!(GetWindow(close_ov, GW_HWNDNEXT), edge);
+        // manifest supportedOS 使 layered 子窗可用；覆盖层必须真正透明，不遮挡客户端像素。
+        assert_ne!(
+            GetWindowLongW(edge, GWL_EXSTYLE) as u32 & WS_EX_LAYERED,
+            0,
+            "edge overlay must be WS_EX_LAYERED"
+        );
+        assert_ne!(
+            GetPropW(close_ov, w!("FocusWindow.CloseOverlayLayered")) as usize,
+            0,
+            "close overlay must pass SetLayeredWindowAttributes"
+        );
+        thread::sleep(Duration::from_millis(120));
+
+        let wait_fit = || {
+            wait_for("pane fills host embed area", || {
+                pane_fills_host(host, pane, side)
+            });
+            wait_for("embedded wx client fills pane without gray gap", || {
+                client_fills_pane(wx, pane)
+            });
+        };
+        wait_fit();
+        assert_edge_ring_shows_client_white(host, wx, side, "initial");
+
+        // 0) 客户窗原生提升自身 Z 序后，宿主重新布局须恢复 关闭层 > 边缘层 > 客户窗。
+        SetWindowPos(
+            wx,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        send(host, WM_EXITSIZEMOVE, 0, 0);
+        wait_for("layout restores edge overlay above client after client raises", || {
+            let hr = rect(host);
+            let (_, ht, cls) = screen_hit(hr.right - 2, (hr.top + hr.bottom) / 2);
+            cls == "FocusWindow.EdgeOverlay"
+                && ht == HTRIGHT as usize
+                && GetWindow(pane, GW_CHILD) == close_ov
+                && GetWindow(close_ov, GW_HWNDNEXT) == edge
+        });
+
+        // 1) 实际命中路径：WindowFromPoint 命中的窗口必须能返回正确缩放码（不能只测宿主 WM_NCHITTEST）。
+        let hr = rect(host);
+        let embed_mid_x = (hr.left + side + hr.right) / 2;
+        let mid_y = (hr.top + hr.bottom) / 2;
+        let right_mid = (hr.right - 2, mid_y);
+        let top_mid = (embed_mid_x, hr.top + 2);
+        let bottom_mid = (embed_mid_x, hr.bottom - 2);
+        let bottom_right = (hr.right - 2, hr.bottom - 2);
+        let top_right = (hr.right - 2, hr.top + 2);
+        for (name, (x, y), cls, ht) in [
+            ("right", right_mid, "FocusWindow.EdgeOverlay", HTRIGHT),
+            ("top", top_mid, "FocusWindow.EdgeOverlay", HTTOP),
+            ("bottom", bottom_mid, "FocusWindow.EdgeOverlay", HTBOTTOM),
+            ("bottom_right", bottom_right, "FocusWindow.EdgeOverlay", HTBOTTOMRIGHT),
+            ("top_right", top_right, "FocusWindow.CloseOverlay", HTTOPRIGHT),
+        ] {
+            let (_, got, got_cls) = screen_hit(x, y);
+            assert_eq!(got_cls, cls, "{name}: unexpected hit window class");
+            assert_eq!(got, ht as usize, "{name}: unexpected hit-test code");
+        }
+        // 右上角覆盖窗左外侧顶部条带仍是 EdgeOverlay HTTOP；嵌入区左上角只是宿主顶部中间，返回 HTTOP 而非 HTTOPLEFT。
+        let (_, ht, cls) = screen_hit(hr.right - px(44) - 2, hr.top + 2);
+        assert_eq!(cls, "FocusWindow.EdgeOverlay");
+        assert_eq!(ht, HTTOP as usize);
+        let (_, ht, cls) = screen_hit(hr.left + side + 2, hr.top + 2);
+        assert_eq!(cls, "FocusWindow.EdgeOverlay");
+        assert_eq!(ht, HTTOP as usize, "embed top-left must map to host HTTOP, not HTTOPLEFT");
+        // 左侧边栏仍由宿主自身处理 HTLEFT。
+        let (_, ht, cls) = screen_hit(hr.left + 1, mid_y);
+        assert_eq!(cls, "FocusWindow.Host");
+        assert_eq!(ht, HTLEFT as usize);
+        // 嵌入区左侧边界与正文中心不得被边缘覆盖层拦截。
+        let (_, _, cls) = screen_hit(hr.left + side + 2, mid_y);
+        assert_eq!(cls, "Qt51514QWindowIcon");
+        let (_, _, cls) = screen_hit(embed_mid_x, mid_y);
+        assert_eq!(cls, "Qt51514QWindowIcon");
+        // DPI 缩放边界：6 DIP 边框与 12 DIP 角落随当前 DPI 缩放。
+        let border = px(6);
+        let corner = px(12);
+        let (_, ht, cls) = screen_hit(hr.right - border, mid_y);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTRIGHT as usize));
+        let (_, _, cls) = screen_hit(hr.right - border - 1, mid_y);
+        assert_eq!(cls, "Qt51514QWindowIcon");
+        let (_, ht, cls) = screen_hit(embed_mid_x, hr.top + border - 1);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTTOP as usize));
+        let (_, _, cls) = screen_hit(embed_mid_x, hr.top + border);
+        assert_eq!(cls, "Qt51514QWindowIcon");
+        let (_, ht, cls) = screen_hit(hr.right - corner, hr.top + 2);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.CloseOverlay", HTTOPRIGHT as usize));
+        let (_, ht, cls) = screen_hit(hr.right - corner - 1, hr.top + 2);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.CloseOverlay", HTTOP as usize));
+        let (_, ht, cls) = screen_hit(hr.right - corner, hr.bottom - 2);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTBOTTOMRIGHT as usize));
+        let (_, ht, cls) = screen_hit(hr.right - corner - 1, hr.bottom - 2);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTBOTTOM as usize));
+
+        // 2) 经真实命中窗口投递 WM_NCLBUTTONDOWN，走宿主原生 sizing loop 改变整个宿主并让内嵌窗贴合。
+        let mon = MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        assert_ne!(GetMonitorInfoW(mon, &mut mi), 0);
+        let work = mi.rcWork;
+        let base_w = 1160.min(work.right - work.left);
+        let base_h = 770.min(work.bottom - work.top);
+        let base_x = work.left + ((work.right - work.left - base_w) / 2).max(0);
+        let base_y = work.top + ((work.bottom - work.top - base_h) / 2).max(0);
+        let reset_host = |x: i32, y: i32, w: i32, h: i32| {
+            SetWindowPos(host, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            thread::sleep(Duration::from_millis(280));
+            wait_fit();
+        };
+        let do_edge_drag = |start: POINT,
+                            move_to: POINT,
+                            expected: &dyn Fn(RECT, RECT) -> bool|
+         -> (RECT, RECT, String) {
+            let before = rect(host);
+            let (hitw, ht, cls) = screen_hit(start.x, start.y);
+            let lp = (((start.y as u16) as isize) << 16) | ((start.x as u16) as isize);
+            let mut cpt = move_to;
+            ScreenToClient(host, &mut cpt);
+            let mv = (((cpt.y as u16) as isize) << 16) | ((cpt.x as u16) as isize);
+            post_synthetic_edge_drag(host, hitw, ht, lp, mv);
+            let end = Instant::now() + Duration::from_secs(4);
+            let mut after = rect(host);
+            while !expected(before, after) && Instant::now() < end {
+                thread::sleep(Duration::from_millis(30));
+                after = rect(host);
+            }
+            thread::sleep(Duration::from_millis(180));
+            let final_after = rect(host);
+            assert!(
+                expected(before, after) && expected(before, final_after),
+                "edge drag did not change expected host edge: before=({},{},{},{}) after=({},{},{},{}) final=({},{},{},{}) hit={} ht={}",
+                before.left,
+                before.top,
+                before.right,
+                before.bottom,
+                after.left,
+                after.top,
+                after.right,
+                after.bottom,
+                final_after.left,
+                final_after.top,
+                final_after.right,
+                final_after.bottom,
+                cls,
+                ht
+            );
+            (before, final_after, cls)
+        };
+        // 右侧
+        reset_host(base_x, base_y, base_w, base_h);
+        let r = rect(host);
+        let (before, after, cls) = do_edge_drag(
+            POINT { x: r.right - 2, y: (r.top + r.bottom) / 2 },
+            POINT { x: r.right - 102, y: (r.top + r.bottom) / 2 },
+            &|b, a| a.right != b.right,
+        );
+        assert_eq!(cls, "FocusWindow.EdgeOverlay");
+        assert_ne!(after.right, before.right, "right edge drag must resize host");
+        wait_fit();
+        // 底部
+        reset_host(base_x, base_y, base_w, base_h);
+        let r = rect(host);
+        let emx = (r.left + side + r.right) / 2;
+        let (before, after, _) = do_edge_drag(
+            POINT { x: emx, y: r.bottom - 2 },
+            POINT { x: emx, y: r.bottom - 82 },
+            &|b, a| a.bottom != b.bottom,
+        );
+        assert_ne!(after.bottom, before.bottom, "bottom edge drag must resize host");
+        wait_fit();
+        // 顶部
+        reset_host(base_x, base_y, base_w, base_h);
+        let r = rect(host);
+        let emx = (r.left + side + r.right) / 2;
+        let (before, after, _) = do_edge_drag(
+            POINT { x: emx, y: r.top + 2 },
+            POINT { x: emx, y: r.top + 82 },
+            &|b, a| a.top != b.top || a.bottom != b.bottom,
+        );
+        assert!(
+            after.top != before.top || after.bottom != before.bottom,
+            "top edge drag must resize host"
+        );
+        wait_fit();
+        // 右下角
+        reset_host(base_x, base_y, base_w, base_h);
+        let r = rect(host);
+        let (before, after, _) = do_edge_drag(
+            POINT { x: r.right - 2, y: r.bottom - 2 },
+            POINT { x: r.right - 102, y: r.bottom - 82 },
+            &|b, a| a.right != b.right && a.bottom != b.bottom,
+        );
+        assert!(
+            after.right != before.right && after.bottom != before.bottom,
+            "bottom-right corner drag must resize host both axes"
+        );
+        wait_fit();
+        // 右上角（命中关闭覆盖窗，边缘仍转发原生缩放）
+        reset_host(base_x, base_y, base_w, base_h);
+        let r = rect(host);
+        let (before, after, cls) = do_edge_drag(
+            POINT { x: r.right - 2, y: r.top + 2 },
+            POINT { x: r.right - 102, y: r.top + 82 },
+            &|b, a| a.right != b.right && (a.top != b.top || a.bottom != b.bottom),
+        );
+        assert_eq!(cls, "FocusWindow.CloseOverlay");
+        assert_ne!(after.right, before.right, "top-right close overlay edge must resize host");
+        wait_fit();
+        // 左侧边栏（宿主自身）
+        reset_host(base_x, base_y, base_w, base_h);
+        let r = rect(host);
+        let (before, after, cls) = do_edge_drag(
+            POINT { x: r.left + 1, y: (r.top + r.bottom) / 2 },
+            POINT { x: r.left + 101, y: (r.top + r.bottom) / 2 },
+            &|b, a| a.left != b.left,
+        );
+        assert_eq!(cls, "FocusWindow.Host");
+        assert_ne!(after.left, before.left, "left sidebar edge drag must still resize host");
+        wait_fit();
+
+        // 3) 模拟真实微信 NC 黑边 (8,0,8,8)：拖拽中（WM_ENTERSIZEMOVE 期间）客户端客户区仍须跟随容器，
+        //    窗口矩形按 NC inset 外扩且无底部空隙/黑带；边缘覆盖层区域同步更新。
+        reset_host(base_x, base_y, base_w, base_h);
+        send(wx, MOCK_NC_FRAME, 1, 0);
+        send(host, WM_EXITSIZEMOVE, 0, 0);
+        wait_fit();
+        assert_edge_ring_shows_client_white(host, wx, side, "nc aligned");
+        let pr_nc = rect(pane);
+        let wr_nc = rect(wx);
+        assert!(
+            wr_nc.left < pr_nc.left
+                && wr_nc.right > pr_nc.right
+                && wr_nc.bottom > pr_nc.bottom,
+            "mock NC inset must be active and compensated by fit_child"
+        );
+        send(host, WM_ENTERSIZEMOVE, 0, 0);
+        let r = rect(host);
+        let grown_h = (r.bottom - r.top + 120).min(work.bottom - r.top);
+        SetWindowPos(
+            host,
+            null_mut(),
+            r.left,
+            r.top,
+            r.right - r.left,
+            grown_h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE,
+        );
+        wait_for("mid-drag wx client follows pane size without gray gap or NC seam", || {
+            let mut hr = RECT::default();
+            GetWindowRect(host, &mut hr);
+            client_fills_pane(wx, pane) && rect(pane).bottom == hr.bottom
+        });
+        assert_edge_ring_shows_client_white(host, wx, side, "mid-drag nc");
+        let pr_mid = rect(pane);
+        let wr_mid = rect(wx);
+        assert!(
+            wr_mid.bottom > pr_mid.bottom && wr_mid.right > pr_mid.right,
+            "mid-drag window rect must keep NC insets outside pane edges"
+        );
+        let r_mid = rect(host);
+        let (_, ht, cls) = screen_hit((r_mid.left + side + r_mid.right) / 2, r_mid.bottom - 2);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTBOTTOM as usize));
+        send(host, WM_EXITSIZEMOVE, 0, 0);
+        thread::sleep(Duration::from_millis(200));
+        wait_fit();
+        assert_edge_ring_shows_client_white(host, wx, side, "post-drag nc");
+
+        // 4) 最大化隐藏边缘覆盖层且不可缩放；还原后恢复命中与贴合。
+        reset_host(base_x, base_y, base_w, base_h);
+        ShowWindowAsync(host, SW_MAXIMIZE);
+        wait_for("host maximized", || IsZoomed(host) != 0);
+        wait_for("edge overlay hidden when maximized", || {
+            IsWindowVisible(edge) == 0
+        });
+        wait_for("maximized wx fills pane", || {
+            pane_fills_host(host, pane, side) && client_fills_pane(wx, pane)
+        });
+        let mut mcr = RECT::default();
+        GetClientRect(host, &mut mcr);
+        let mut morigin = POINT::default();
+        ClientToScreen(host, &mut morigin);
+        let max_right = morigin.x + mcr.right;
+        let max_mid_y = morigin.y + mcr.bottom / 2;
+        let (_, ht, cls) = screen_hit(max_right - 2, max_mid_y);
+        assert_ne!(cls, "FocusWindow.EdgeOverlay");
+        assert!(
+            !matches!(
+                ht as u32,
+                HTLEFT | HTRIGHT | HTTOP | HTBOTTOM | HTTOPLEFT | HTTOPRIGHT | HTBOTTOMLEFT | HTBOTTOMRIGHT
+            ),
+            "maximized edge must not resize"
+        );
+        ShowWindowAsync(host, SW_RESTORE);
+        wait_for("host restored", || IsZoomed(host) == 0);
+        wait_for("edge overlay visible after restore", || {
+            IsWindowVisible(edge) != 0
+        });
+        wait_fit();
+        assert_edge_ring_shows_client_white(host, wx, side, "restored nc");
+        let r = rect(host);
+        let (_, ht, cls) = screen_hit(r.right - 2, (r.top + r.bottom) / 2);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTRIGHT as usize));
+
+        // 5) 贴靠工作区右/下边缘时，嵌入区外边缘仍可命中并缩放整个宿主。
+        let flush_w = base_w.min(work.right - work.left);
+        let flush_h = base_h.min(work.bottom - work.top);
+        reset_host(work.right - flush_w, work.bottom - flush_h, flush_w, flush_h);
+        let r = rect(host);
+        assert_eq!(r.right, work.right, "host should sit flush to work area right edge");
+        assert_eq!(r.bottom, work.bottom, "host should sit flush to work area bottom edge");
+        let (_, ht, cls) = screen_hit(r.right - 2, (r.top + r.bottom) / 2);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTRIGHT as usize));
+        let (_, ht, cls) = screen_hit((r.left + side + r.right) / 2, r.bottom - 2);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTBOTTOM as usize));
+        let (before, after, _) = do_edge_drag(
+            POINT { x: r.right - 2, y: (r.top + r.bottom) / 2 },
+            POINT { x: r.right - 102, y: (r.top + r.bottom) / 2 },
+            &|b, a| a.right != b.right,
+        );
+        assert_ne!(after.right, before.right, "flush right edge must still resize host");
+        wait_fit();
+        reset_host(base_x, base_y, base_w, base_h);
+
+        // 6) 微信关闭覆盖窗收托盘保持嵌入；托盘恢复后边缘覆盖层与缩放恢复可用。
+        wait_for("close overlay visible before tray hide", || {
+            IsWindowVisible(close_ov) != 0
+        });
+        let cr = rect(close_ov);
+        let click_lp = ((((cr.bottom - cr.top) / 2) as usize) << 16)
+            | (((cr.right - cr.left) / 2) as usize);
+        PostMessageW(close_ov, WM_LBUTTONDOWN, 1usize, click_lp as isize);
+        PostMessageW(close_ov, WM_LBUTTONUP, 0, click_lp as isize);
+        wait_for("close overlay hides host to tray keeping wx embedded", || {
+            IsWindowVisible(host) == 0
+                && GetAncestor(wx, GA_ROOT) == host
+                && list_count(host) == 1
+        });
+        assert_eq!(IsWindowVisible(edge), 0, "edge overlay must hide with host to tray");
+        thread::sleep(Duration::from_millis(GetDoubleClickTime() as u64 + 200));
+        send(host, WM_APP + 1, 1, WM_LBUTTONUP as _);
+        wait_for("tray reopen restores host, embedded wx and edge overlay", || {
+            IsWindowVisible(host) != 0
+                && in_host(host, wx)
+                && IsWindowVisible(edge) != 0
+        });
+        wait_fit();
+        assert_edge_ring_shows_client_white(host, wx, side, "tray restored nc");
+        let r = rect(host);
+        let (_, ht, cls) = screen_hit(r.right - 2, (r.top + r.bottom) / 2);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTRIGHT as usize));
+        let (before, after, _) = do_edge_drag(
+            POINT { x: r.right - 2, y: (r.top + r.bottom) / 2 },
+            POINT { x: r.right - 102, y: (r.top + r.bottom) / 2 },
+            &|b, a| a.right != b.right,
+        );
+        assert_ne!(after.right, before.right, "edge resize must work after tray restore");
+        wait_fit();
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        PostMessageW(tray_wnd, WM_CLOSE, 0, 0);
+        tray_thread.join().unwrap();
+        drop(wx_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: embedded edge/corner resize via real hit windows (DPI-scaled), mid-drag fit, maximize/restore, flush work-area snap, tray hide/restore");
+    });
+}
+
+#[test]
+fn embedded_edge_resize_during_blocked_printwindow_stays_nonblocking() {
+    test_desktop("embed-edge-printblock", |exe, mock, label| unsafe {
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        send(wx, MOCK_SUB_RENDER, 1, 0);
+        write_auto_attach_disabled(exe);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("print-block test discovered wx", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 1
+        });
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("print-block test attached wx", || {
+            GetAncestor(wx, GA_ROOT) == host && in_host(host, wx)
+        });
+        let pane = GetParent(wx);
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let side = (216 * dpi + 48) / 96;
+        let mut edge = null_mut();
+        wait_for("print-block edge overlay ready", || {
+            edge = edge_overlay_of(pane);
+            !edge.is_null() && IsWindowVisible(edge) != 0
+        });
+        let mon = MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        assert_ne!(GetMonitorInfoW(mon, &mut mi), 0);
+        let work = mi.rcWork;
+        let base_w = 1160.min(work.right - work.left);
+        let base_h = 770.min(work.bottom - work.top);
+        let base_x = work.left + ((work.right - work.left - base_w) / 2).max(0);
+        let base_y = work.top + ((work.bottom - work.top - base_h) / 2).max(0);
+        SetWindowPos(
+            host,
+            null_mut(),
+            base_x,
+            base_y,
+            base_w,
+            base_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        thread::sleep(Duration::from_millis(280));
+        wait_for("wx aligned before PrintWindow block", || {
+            pane_fills_host(host, pane, side) && client_fills_pane(wx, pane)
+        });
+
+        // 等接入保护窗结束，令角标采样线程进入 mock 子窗的 PrintWindow 阻塞点（静默模式不隐藏窗口）。
+        thread::sleep(Duration::from_millis(360));
+        let hold_name = utf(&format!("Local\\FocusWindowPrintHold_{:x}", wx as usize));
+        let entered_name = utf(&format!("Local\\FocusWindowPrintEntered_{:x}", wx as usize));
+        let hold_ev = CreateEventW(null(), 1, 0, hold_name.as_ptr());
+        let entered_ev = CreateEventW(null(), 1, 0, entered_name.as_ptr());
+        assert!(!hold_ev.is_null() && !entered_ev.is_null());
+        UpdateWindow(wx);
+        send(wx, MOCK_BLOCK_PRINT, 2, 0);
+        wait_for("mock PrintWindow enters blocking wait", || {
+            WaitForSingleObject(entered_ev, 0) == WAIT_OBJECT_0
+        });
+        assert_ne!(IsWindowVisible(host), 0, "quiet PrintWindow block must keep host visible");
+
+        // PrintWindow 在途阻塞期间：通过边缘覆盖层命中窗口走原生 sizing loop，宿主必须及时响应并改变尺寸。
+        let hr = rect(host);
+        let start = POINT {
+            x: hr.right - 2,
+            y: (hr.top + hr.bottom) / 2,
+        };
+        let (hitw, ht, cls) = screen_hit(start.x, start.y);
+        assert_eq!(
+            (cls.as_str(), ht),
+            ("FocusWindow.EdgeOverlay", HTRIGHT as usize)
+        );
+        let lp = (((start.y as u16) as isize) << 16) | ((start.x as u16) as isize);
+        let mut move_to = POINT {
+            x: hr.right - 102,
+            y: (hr.top + hr.bottom) / 2,
+        };
+        ScreenToClient(host, &mut move_to);
+        let mv = (((move_to.y as u16) as isize) << 16) | ((move_to.x as u16) as isize);
+        let resize_at = Instant::now();
+        post_synthetic_edge_drag(host, hitw, ht, lp, mv);
+        wait_for("edge resize completes while PrintWindow blocked", || {
+            rect(host).right != hr.right
+        });
+        assert!(
+            resize_at.elapsed() < Duration::from_millis(2500),
+            "native sizing must not block on in-flight PrintWindow: {:?}",
+            resize_at.elapsed()
+        );
+        // 宿主线程在阻塞期间仍可响应查询，未重新引入跨进程队列阻塞。
+        let query_at = Instant::now();
+        assert_eq!(list_count(host), 1);
+        assert!(
+            query_at.elapsed() < Duration::from_millis(1000),
+            "host thread must stay responsive while resizing during blocked PrintWindow"
+        );
+        assert_eq!(GetParent(wx), pane, "blocked child must stay embedded during resize");
+        assert_ne!(IsWindowVisible(host), 0);
+        assert_ne!(IsWindowVisible(edge), 0);
+
+        // 释放 PrintWindow 后，缩放期间投递的异步贴合生效，客户区铺满新容器尺寸。
+        SetEvent(hold_ev);
+        wait_for("blocked wx fits resized pane after PrintWindow releases", || {
+            pane_fills_host(host, pane, side) && client_fills_pane(wx, pane)
+        });
+        // 解除阻塞后再次通过覆盖层缩放确认正常可用。
+        let hr2 = rect(host);
+        let (hitw, ht, cls) = screen_hit((hr2.left + side + hr2.right) / 2, hr2.bottom - 2);
+        assert_eq!(
+            (cls.as_str(), ht),
+            ("FocusWindow.EdgeOverlay", HTBOTTOM as usize)
+        );
+        let lp = ((((hr2.bottom - 2) as u16) as isize) << 16)
+            | ((((hr2.left + side + hr2.right) / 2) as u16) as isize);
+        let mut move_to = POINT {
+            x: (hr2.left + side + hr2.right) / 2,
+            y: hr2.bottom - 82,
+        };
+        ScreenToClient(host, &mut move_to);
+        let mv = (((move_to.y as u16) as isize) << 16) | ((move_to.x as u16) as isize);
+        post_synthetic_edge_drag(host, hitw, ht, lp, mv);
+        wait_for("post-release edge resize still works", || {
+            rect(host).bottom != hr2.bottom
+        });
+        wait_for("post-release wx still fits", || {
+            pane_fills_host(host, pane, side) && client_fills_pane(wx, pane)
+        });
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        CloseHandle(hold_ev);
+        CloseHandle(entered_ev);
+        drop(wx_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: edge native sizing stays nonblocking while PrintWindow is blocked, async fit lands after release");
+    });
+}
+
+#[test]
+fn embedded_edge_resize_switches_between_wechat_and_qq() {
+    test_desktop("embed-edge-switch", |exe, mock, label| unsafe {
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        let qq_exe = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq_exe).unwrap();
+        let qq_proc = spawn(&qq_exe, "--exact mock_qq", label);
+        let mut q = null_mut();
+        let mut q_extra = null_mut();
+        wait_for("switch test QQ windows ready", || {
+            q = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            q_extra = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            !q.is_null() && !q_extra.is_null()
+        });
+        ShowWindowAsync(q_extra, SW_HIDE);
+        wait_for("extra QQ hidden", || IsWindowVisible(q_extra) == 0);
+        write_auto_attach_disabled(exe);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("host discovered wx and qq", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("wx and qq attached", || {
+            GetAncestor(wx, GA_ROOT) == host && GetAncestor(q, GA_ROOT) == host
+        });
+        let wx_pane = GetParent(wx);
+        let qq_pane = GetParent(q);
+        let wx_idx = (0..2)
+            .find(|&i| send(host, QUERY_STATE, 7, i as isize) == wx as usize)
+            .unwrap();
+        let qq_idx = 1 - wx_idx;
+        send(host, WM_APP + 4, wx_idx, 0);
+        wait_for("wx active with overlay", || {
+            in_host(host, wx) && IsWindowVisible(edge_overlay_of(wx_pane)) != 0
+        });
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let side = (216 * dpi + 48) / 96;
+        let mut wx_edge = null_mut();
+        let mut qq_edge = null_mut();
+        wait_for("both edge overlays ready", || {
+            wx_edge = edge_overlay_of(wx_pane);
+            qq_edge = edge_overlay_of(qq_pane);
+            !wx_edge.is_null() && !qq_edge.is_null() && IsWindowVisible(wx_edge) != 0
+        });
+        assert_eq!(
+            IsWindowVisible(qq_edge),
+            0,
+            "inactive QQ edge overlay must stay hidden"
+        );
+        let mon = MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        assert_ne!(GetMonitorInfoW(mon, &mut mi), 0);
+        let work = mi.rcWork;
+        let base_w = 1160.min(work.right - work.left);
+        let base_h = 770.min(work.bottom - work.top);
+        let base_x = work.left + ((work.right - work.left - base_w) / 2).max(0);
+        let base_y = work.top + ((work.bottom - work.top - base_h) / 2).max(0);
+        let reset_host = || {
+            SetWindowPos(
+                host,
+                null_mut(),
+                base_x,
+                base_y,
+                base_w,
+                base_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            thread::sleep(Duration::from_millis(280));
+        };
+        reset_host();
+        wait_for("wx fills reset host before edge hit", || {
+            pane_fills_host(host, wx_pane, side) && same_rect(rect(wx), rect(wx_pane))
+        });
+
+        // 当前微信活动：边缘命中微信覆盖层。
+        let hr = rect(host);
+        let (hitw, ht, cls) = screen_hit(hr.right - 2, (hr.top + hr.bottom) / 2);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTRIGHT as usize));
+        assert_eq!(GetParent(hitw), wx_pane);
+
+        // 切到 QQ：旧覆盖层隐藏，QQ 覆盖层显示并接管边缘（QQ 无关闭覆盖窗，右上角也是缩放）。
+        send(host, WM_APP + 4, qq_idx, 0);
+        wait_for("qq active with its overlay", || {
+            active_idx(host) == qq_idx as isize
+                && in_host(host, q)
+                && IsWindowVisible(qq_edge) != 0
+                && IsWindowVisible(wx_edge) == 0
+        });
+        reset_host();
+        wait_for("qq fills reset host before edge hit", || {
+            pane_fills_host(host, qq_pane, side) && qq_fills_pane(q)
+        });
+        let hr = rect(host);
+        let (hitw, ht, cls) = screen_hit(hr.right - 2, (hr.top + hr.bottom) / 2);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTRIGHT as usize));
+        assert_eq!(GetParent(hitw), qq_pane);
+        let (hitw, ht, cls) = screen_hit(hr.right - 2, hr.top + 2);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTTOPRIGHT as usize));
+        assert_eq!(GetParent(hitw), qq_pane);
+        // QQ 客户窗自行 HWND_TOP 后重新布局，边缘层须恢复为 pane 顶层。
+        SetWindowPos(
+            q,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        send(host, WM_EXITSIZEMOVE, 0, 0);
+        wait_for("layout restores QQ edge overlay above client", || {
+            let hr = rect(host);
+            let (hitw, ht, cls) = screen_hit(hr.right - 2, (hr.top + hr.bottom) / 2);
+            cls == "FocusWindow.EdgeOverlay"
+                && ht == HTRIGHT as usize
+                && GetParent(hitw) == qq_pane
+                && GetWindow(qq_pane, GW_CHILD) == qq_edge
+        });
+
+        // 通过 QQ 覆盖层缩放宿主，QQ 内容按 4 DIP 内边距贴合且不露底。
+        let start = POINT { x: hr.right - 2, y: (hr.top + hr.bottom) / 2 };
+        let mut move_to = POINT { x: hr.right - 102, y: (hr.top + hr.bottom) / 2 };
+        ScreenToClient(host, &mut move_to);
+        let mv = (((move_to.y as u16) as isize) << 16) | ((move_to.x as u16) as isize);
+        let lp = (((start.y as u16) as isize) << 16) | ((start.x as u16) as isize);
+        post_synthetic_edge_drag(host, hitw, ht, lp, mv);
+        wait_for("QQ edge drag resizes host", || rect(host).right != hr.right);
+        thread::sleep(Duration::from_millis(180));
+        let after = rect(host);
+        assert_ne!(after.right, hr.right, "QQ edge drag must resize host");
+        wait_for("QQ pane fills host and content fills pane after edge resize", || {
+            pane_fills_host(host, qq_pane, side) && qq_fills_pane(q)
+        });
+
+        // 切回微信：QQ 覆盖层隐藏，微信覆盖层恢复并继续可缩放。
+        send(host, WM_APP + 4, wx_idx, 0);
+        wait_for("wx active again with its overlay", || {
+            active_idx(host) == wx_idx as isize
+                && in_host(host, wx)
+                && IsWindowVisible(wx_edge) != 0
+                && IsWindowVisible(qq_edge) == 0
+        });
+        reset_host();
+        wait_for("wx pane fills host and wx fills pane after switch back", || {
+            pane_fills_host(host, wx_pane, side) && same_rect(rect(wx), rect(wx_pane))
+        });
+        let hr = rect(host);
+        let start = POINT { x: (hr.left + side + hr.right) / 2, y: hr.bottom - 2 };
+        let mut move_to = POINT { x: (hr.left + side + hr.right) / 2, y: hr.bottom - 82 };
+        ScreenToClient(host, &mut move_to);
+        let mv = (((move_to.y as u16) as isize) << 16) | ((move_to.x as u16) as isize);
+        let lp = (((start.y as u16) as isize) << 16) | ((start.x as u16) as isize);
+        let (hitw, ht, cls) = screen_hit(start.x, start.y);
+        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTBOTTOM as usize));
+        post_synthetic_edge_drag(host, hitw, ht, lp, mv);
+        wait_for("wx bottom edge drag resizes host", || {
+            rect(host).bottom != hr.bottom
+        });
+        thread::sleep(Duration::from_millis(180));
+        let after2 = rect(host);
+        assert_ne!(after2.bottom, hr.bottom, "wx bottom edge drag must resize host");
+        wait_for("wx pane fills host after bottom edge resize", || {
+            pane_fills_host(host, wx_pane, side) && same_rect(rect(wx), rect(wx_pane))
+        });
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(wx_proc);
+        drop(qq_proc);
+        fs::remove_file(&qq_exe).unwrap();
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: edge overlay follows active client across WeChat/QQ switch, resizes host and keeps both clients fitted");
     });
 }

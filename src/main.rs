@@ -4867,7 +4867,12 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                 PostMessageW(w, m, wp, lp);
                 Some(0)
             }
-            WM_CLOSE | WM_COMMAND | WM_ENDSESSION => Some(0),
+            WM_CLOSE => {
+                // 重入期间收到的关闭请求不丢弃，待当前事件返回后再处理。
+                PostMessageW(w, m, wp, lp);
+                Some(0)
+            }
+            WM_COMMAND | WM_ENDSESSION => Some(0),
                 _ => None,
             }
         }
