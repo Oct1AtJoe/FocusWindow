@@ -55,11 +55,12 @@ const UPDATE_PERIOD_TIMER: usize = 14;
 const FAST_BADGE_TIMER: usize = 15;
 const UPDATE_DELAY_MS: u32 = 30_000;
 const UPDATE_PERIOD_MS: u32 = 6 * 60 * 60 * 1000;
-const FAST_BADGE_MS: u32 = 280;
+const WECHAT_FAST_BADGE_MS: u32 = 280;
+const QQ_FAST_BADGE_MS: u32 = 380;
 const FIT_RETRY_MS: u32 = 120;
 const FIT_MAX_RETRIES: u8 = 10;
 const WECHAT_INPUT_QUIET_MS: u64 = 250;
-const QQ_INPUT_QUIET_MS: u64 = 900;
+const QQ_INPUT_QUIET_MS: u64 = 350;
 const SWITCH_QUIET_MS: u64 = 750;
 const WECHAT_SWITCH_QUIET_MS: u64 = 250;
 const QQ_PARKED_SAMPLE_MS: u64 = 1350;
@@ -123,6 +124,14 @@ fn input_quiet_ms(is_qq: bool) -> u64 {
         QQ_INPUT_QUIET_MS
     } else {
         WECHAT_INPUT_QUIET_MS
+    }
+}
+
+fn fast_badge_ms(is_qq: bool) -> u32 {
+    if is_qq {
+        QQ_FAST_BADGE_MS
+    } else {
+        WECHAT_FAST_BADGE_MS
     }
 }
 
@@ -2049,7 +2058,7 @@ impl App {
             let now = Instant::now();
             let is_qq = c.kind == Kind::Qq;
             let is_parked = c.parked();
-            // 用户正在与当前活跃前台窗口交互的静默期内（微信 250ms / QQ 900ms）跳过其 PrintWindow，后台窗口照常采样。
+            // 用户正在与当前活跃前台窗口交互的静默期内（微信 250ms / QQ 350ms）跳过其 PrintWindow，后台窗口照常采样。
             if active_idx == Some(i)
                 && host_live
                 && !is_parked
@@ -2087,39 +2096,47 @@ impl App {
         }
     }
 
-    unsafe fn schedule_wechat_fast_badge(&self) {
+    unsafe fn schedule_fast_badge(&self) {
         if IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0 {
             return;
         }
-        if self
-            .current()
-            .is_some_and(|c| c.kind == Kind::WeChat && c.valid() && !c.parked() && c.unread())
-        {
-            SetTimer(self.host, FAST_BADGE_TIMER, FAST_BADGE_MS, None);
-        }
-    }
-
-    unsafe fn sample_wechat_fast(&mut self) {
-        if self.resizing || IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0 {
+        let Some(c) = self.current() else {
+            return;
+        };
+        if !c.valid() || c.parked() || !c.unread() {
             return;
         }
-        let now = Instant::now();
-        if self.last_pane_input.is_some_and(|t| {
-            now.saturating_duration_since(t) < Duration::from_millis(WECHAT_INPUT_QUIET_MS)
-        }) {
+        let is_qq = c.kind == Kind::Qq;
+        if is_qq
+            && should_skip_badge_sample(true, false, Instant::now(), self.switch_quiet_at, None)
+        {
+            return;
+        }
+        SetTimer(self.host, FAST_BADGE_TIMER, fast_badge_ms(is_qq), None);
+    }
+
+    unsafe fn sample_fast_badge(&mut self) {
+        if self.resizing || IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0 {
             return;
         }
         let Some(i) = self.active_index() else {
             return;
         };
+        let now = Instant::now();
         let c = &mut self.clients[i];
-        if c.kind != Kind::WeChat || !c.valid() || c.parked() || !c.unread() {
+        let is_qq = c.kind == Kind::Qq;
+        if self.last_pane_input.is_some_and(|t| {
+            now.saturating_duration_since(t) < Duration::from_millis(input_quiet_ms(is_qq))
+        }) {
+            return;
+        }
+        if !c.valid() || c.parked() || !c.unread() {
             return;
         }
         let Some(e) = &mut c.embedded else {
             return;
         };
-        if should_skip_badge_sample(false, false, now, self.switch_quiet_at, e.last_badge_sample) {
+        if should_skip_badge_sample(is_qq, false, now, self.switch_quiet_at, e.last_badge_sample) {
             return;
         }
         self.sampler.send(badge::Request {
@@ -2129,7 +2146,7 @@ impl App {
             pane: e.pane as usize,
             generation: c.generation,
             root: self.host as usize,
-            allow_full: false,
+            allow_full: is_qq,
         });
         e.last_badge_sample = Some(now);
     }
@@ -2241,12 +2258,8 @@ impl App {
                 && IsIconic(self.host) == 0
                 && IsWindowVisible(self.host) != 0
             {
-                // 微信内部焦点切换不再无限续杯静默期，改走单次快速补采。
-                if is_qq {
-                    self.last_pane_input = Some(Instant::now());
-                } else {
-                    self.schedule_wechat_fast_badge();
-                }
+                // 微信/QQ 内部焦点切换不再无限续杯静默期，改走单次快速补采。
+                self.schedule_fast_badge();
                 return;
             }
         }
@@ -2450,7 +2463,7 @@ impl App {
         self.last_pane_input = Some(Instant::now());
         self.last_pane_click = None;
         self.focus_clicked_pane(pane);
-        self.schedule_wechat_fast_badge();
+        self.schedule_fast_badge();
     }
 
     unsafe fn handle_pane_click(&mut self, pane: HWND, lp: isize) {
@@ -2466,7 +2479,7 @@ impl App {
         {
             return;
         }
-        self.schedule_wechat_fast_badge();
+        self.schedule_fast_badge();
         let Some(target_hwnd) = self
             .current()
             .filter(|c| c.embedded.as_ref().is_some_and(|e| e.pane == pane) && c.valid() && !c.parked())
@@ -3366,7 +3379,7 @@ impl App {
             }
             WM_TIMER if wp == FAST_BADGE_TIMER => {
                 KillTimer(w, FAST_BADGE_TIMER);
-                self.sample_wechat_fast();
+                self.sample_fast_badge();
             }
             WM_TIMER if wp == TOAST_TIMER => self.clear_toast(),
             WM_TIMER if wp == ANIM_TIMER => self.tick_anim(),
@@ -4876,9 +4889,12 @@ fn free_number_reuses_smallest_gap() {
 #[test]
 fn badge_sample_quiet_period_and_qq_parked_throttle() {
     assert_eq!(input_quiet_ms(false), 250);
-    assert_eq!(input_quiet_ms(true), 900);
+    assert_eq!(input_quiet_ms(true), 350);
     assert_eq!(switch_quiet_ms(false), 250);
     assert_eq!(switch_quiet_ms(true), 750);
+    assert_eq!(QQ_PARKED_SAMPLE_MS, 1350);
+    assert_eq!(fast_badge_ms(false), 280);
+    assert_eq!(fast_badge_ms(true), 380);
 
     let t0 = Instant::now();
     let switch_at = Some(t0);
@@ -4898,7 +4914,14 @@ fn badge_sample_quiet_period_and_qq_parked_throttle() {
         switch_at,
         None
     ));
-    // QQ 切号冷静期仍保持 750ms：250ms/749ms 跳过，750ms 放行。
+    // QQ 切号冷静期仍保持 750ms：250ms/749ms 跳过（含前台快速补采路径 parked=false），750ms 放行。
+    assert!(should_skip_badge_sample(
+        true,
+        false,
+        t0 + Duration::from_millis(QQ_FAST_BADGE_MS as u64),
+        switch_at,
+        None
+    ));
     assert!(should_skip_badge_sample(
         true,
         true,

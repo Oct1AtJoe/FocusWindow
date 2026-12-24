@@ -428,8 +428,23 @@ unsafe extern "system" fn mock_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
             }
             // 模拟真实微信 4.x 主窗接收客户区坐标点击切换会话（验证 post_client_click 路径）。
             if GetPropW(w, w!("MOW_WX_CLICK")) as usize != 0 {
-                if (68..308).contains(&x) && (80..340).contains(&y) {
-                    let row = (y - 80) / 65;
+                let list = GetPropW(w, w!("MOW_LIST")) as HWND;
+                let (mut ox, mut oy) = (68, 80);
+                if !list.is_null() {
+                    let mut lr = RECT::default();
+                    if GetWindowRect(list, &mut lr) != 0 {
+                        let mut tl = POINT {
+                            x: lr.left,
+                            y: lr.top,
+                        };
+                        if ScreenToClient(w, &mut tl) != 0 {
+                            ox = tl.x;
+                            oy = tl.y;
+                        }
+                    }
+                }
+                if (ox..ox + 240).contains(&x) && (oy..oy + 260).contains(&y) {
+                    let row = (y - oy) / 65;
                     let id = match row {
                         0 => 101usize,
                         1 => 104usize,
@@ -5812,5 +5827,141 @@ fn qq_pop_out_reveals_minimized_and_preserves_normal_state() {
         let _ = fs::remove_file(qq);
         let _ = fs::remove_file(exe.with_extension("json"));
         println!("PASS: QQ pop-out reveals minimized/maximized-minimized windows, preserves normal/parked state, and exit keeps minimized restore");
+    });
+}
+
+#[test]
+fn qq_fast_badge_clear_respects_quiet_and_switch_cooldown() {
+    test_desktop("qq-fast-badge-clear", |exe, mock, label| unsafe {
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let process = spawn(&qq, "--exact mock_qq", label);
+        let mut q = null_mut();
+        let mut other = null_mut();
+        wait_for("two QQ windows ready", || {
+            q = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ (0)"));
+            other = FindWindowW(w!("Chrome_WidgetWin_1"), w!("[0] QQ"));
+            !q.is_null() && IsIconic(other) != 0
+        });
+        assert_eq!(send(q, MOCK_SUB_RENDER, 4, 0), 0);
+        write_auto_attach_disabled(exe);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("two QQ discovered", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+        let q_idx = usize::from(q > other);
+        let other_idx = 1 - q_idx;
+        send(host, WM_APP + 4, other_idx, 0);
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("other QQ attached", || in_host(host, other));
+        send(host, WM_APP + 4, q_idx, 0);
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("target QQ attached and active", || {
+            in_host(host, q) && active_idx(host) == q_idx as isize
+        });
+        // 等过 750ms 切号冷静期，进入前台稳态。
+        thread::sleep(Duration::from_millis(850));
+
+        let pane = GetParent(q);
+        let dpi = GetDpiForWindow(pane).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let body_lp = (((px(180) as u16) as isize) << 16) | ((px(180) as u16) as isize);
+        let total_unread = || (send(host, WM_APP + 7, 0, 0) >> 8) as u32;
+
+        // 1) 前台稳态未读 QQ：点击后 0~260ms 保持未读静默保护，停手后 <900ms 快速清零。
+        send(q, WM_APP, 1, 0);
+        wait_for("qq badge detected", || {
+            total_unread() == 1 && (send(host, WM_APP + 7, 0, 0) & 1) != 0
+        });
+        send(q, WM_APP, 0, 0);
+        let t0 = Instant::now();
+        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, body_lp);
+        thread::sleep(Duration::from_millis(260));
+        assert_eq!(
+            total_unread(),
+            1,
+            "0~260ms quiet window must protect foreground QQ badge sample"
+        );
+        wait_for("qq badge cleared quickly", || total_unread() == 0);
+        let clear_ms = t0.elapsed();
+        assert!(
+            clear_ms < Duration::from_millis(900),
+            "expected QQ fast badge clear < 900ms, got {}ms",
+            clear_ms.as_millis()
+        );
+
+        // 2) 连续每 150ms 触发 EVENT_OBJECT_FOCUS 不得无限续杯静默期阻塞清零（<1000ms）。
+        send(q, WM_APP, 1, 0);
+        wait_for("qq badge shown again", || total_unread() == 1);
+        send(q, WM_APP, 0, 0);
+        let t1 = Instant::now();
+        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, body_lp);
+        let mut cleared_during_focus = false;
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(150));
+            NotifyWinEvent(EVENT_OBJECT_FOCUS, q, OBJID_CLIENT, CHILDID_SELF as i32);
+            if total_unread() == 0 {
+                cleared_during_focus = true;
+                break;
+            }
+        }
+        if !cleared_during_focus {
+            wait_for("qq badge clears despite repeated focus events", || {
+                total_unread() == 0
+            });
+        }
+        let focus_clear_ms = t1.elapsed();
+        assert!(
+            focus_clear_ms < Duration::from_millis(1000),
+            "repeated EVENT_OBJECT_FOCUS must not stall QQ badge clear, got {}ms",
+            focus_clear_ms.as_millis()
+        );
+
+        // 3) 切号刚切到 QQ 的 750ms 冷静期内不得提前清零。
+        send(q, WM_APP, 1, 0);
+        wait_for("qq badge shown before switch", || total_unread() == 1);
+        send(host, WM_APP + 4, other_idx, 0);
+        wait_for("switched to other QQ", || {
+            in_host(host, other) && active_idx(host) == other_idx as isize
+        });
+        assert_eq!(total_unread(), 1, "unread must remain 1 on background QQ");
+        let t2 = Instant::now();
+        send(host, WM_APP + 4, q_idx, 0);
+        wait_for("switched back to target QQ", || {
+            in_host(host, q) && active_idx(host) == q_idx as isize
+        });
+        send(q, WM_APP, 0, 0);
+        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, body_lp);
+        let remain = Duration::from_millis(550).saturating_sub(t2.elapsed());
+        if !remain.is_zero() {
+            thread::sleep(remain);
+        }
+        assert!(
+            t2.elapsed() < Duration::from_millis(750),
+            "switch cooldown check exceeded 750ms: {}ms",
+            t2.elapsed().as_millis()
+        );
+        assert_eq!(
+            total_unread(),
+            1,
+            "QQ 750ms switch cooldown must not clear badge early at {}ms",
+            t2.elapsed().as_millis()
+        );
+        wait_for("qq badge clears after switch cooldown", || total_unread() == 0);
+        let switch_clear_ms = t2.elapsed();
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        PostMessageW(q, WM_CLOSE, 0, 0);
+        drop(process);
+        let _ = fs::remove_file(qq);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!(
+            "PASS: qq fast badge clear={}ms (0-260ms quiet), repeated focus clear={}ms, switch cooldown clear={}ms",
+            clear_ms.as_millis(),
+            focus_clear_ms.as_millis(),
+            switch_clear_ms.as_millis()
+        );
     });
 }
