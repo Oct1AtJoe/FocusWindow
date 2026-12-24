@@ -7825,3 +7825,175 @@ fn embedded_edge_resize_switches_between_wechat_and_qq() {
         println!("PASS: edge overlay follows active client across WeChat/QQ switch, resizes host and keeps both clients fitted");
     });
 }
+
+unsafe fn client_surface_px(host: HWND, x: i32, y: i32) -> Option<u32> {
+    let dc = GetDC(host);
+    if dc.is_null() {
+        return None;
+    }
+    let mem = CreateCompatibleDC(dc);
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as _,
+            biWidth: 1,
+            biHeight: -1,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = null_mut();
+    let bmp = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if bmp.is_null() || bits.is_null() {
+        DeleteDC(mem);
+        ReleaseDC(host, dc);
+        return None;
+    }
+    let old = SelectObject(mem, bmp);
+    let ok = BitBlt(mem, 0, 0, 1, 1, dc, x, y, SRCCOPY);
+    GdiFlush();
+    let px = if ok != 0 { Some(*(bits as *const u32)) } else { None };
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(host, dc);
+    px
+}
+
+fn px_close(a: u32, b: u32, tol: u8) -> bool {
+    let [ab, ag, ar, _] = a.to_le_bytes();
+    let [bb, bg, br, _] = b.to_le_bytes();
+    ar.abs_diff(br) <= tol && ag.abs_diff(bg) <= tol && ab.abs_diff(bb) <= tol
+}
+
+// 拖拽缩放时新暴露的窗口表面在 WM_PAINT 前为纯黑；宿主必须在缩放消息返回前同步补画侧栏，
+// 并保证侧栏像素在放大/缩小/左上贴边拖拽期间立即等于最终绘制结果，不留黑帧/底色空帧。
+#[test]
+fn embedded_resize_sidebar_has_no_black_flash() {
+    test_desktop("sidebar-flash", |exe, mock, label| unsafe {
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        write_auto_attach_disabled(exe);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("flash test discovered wx", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 1
+        });
+        send(host, WM_COMMAND, 107, 0);
+        wait_for("flash test attached wx", || {
+            GetAncestor(wx, GA_ROOT) == host && in_host(host, wx)
+        });
+        let pane = GetParent(wx);
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let side = px(216);
+        wait_for("flash test pane fits", || pane_fills_host(host, pane, side));
+        thread::sleep(Duration::from_millis(500));
+        let mon = MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        assert_ne!(GetMonitorInfoW(mon, &mut mi), 0);
+        let work = mi.rcWork;
+        let base_w = (work.right - work.left - 220).clamp(780, 1000);
+        let base_h = (work.bottom - work.top - 160).clamp(560, 680);
+        let base_x = work.left + ((work.right - work.left - base_w) / 2).max(0);
+        let base_y = work.top + ((work.bottom - work.top - base_h) / 2).max(0);
+        SetWindowPos(
+            host,
+            null_mut(),
+            base_x,
+            base_y,
+            base_w,
+            base_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        wait_for("flash test base pane fits", || pane_fills_host(host, pane, side));
+        thread::sleep(Duration::from_millis(400));
+        let mid_x = px(100);
+        let mid_y = px(360);
+        let steady_mid = client_surface_px(host, mid_x, mid_y).expect("window dc sample failed");
+        let points_for = |h: i32| -> Vec<(i32, i32)> {
+            vec![
+                (px(4), h - px(4)),
+                (px(100), h - px(4)),
+                (side - px(4), h - px(4)),
+                (px(100), h / 2),
+            ]
+        };
+        let steps: &[(i32, i32, i32, i32)] = &[
+            (base_x, base_y, base_w + 60, base_h + 60),
+            (base_x, base_y, base_w + 60, base_h + 130),
+            (base_x, base_y, base_w + 140, base_h + 130),
+            (base_x, base_y, base_w + 140, base_h + 40),
+            (base_x - 40, base_y - 30, base_w + 180, base_h + 100),
+            (base_x, base_y, base_w, base_h),
+        ];
+        send(host, WM_ENTERSIZEMOVE, 0, 0);
+        for (si, &(x, y, w, h)) in steps.iter().enumerate() {
+            SetWindowPos(
+                host,
+                null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let mut cr = RECT::default();
+            GetClientRect(host, &mut cr);
+            assert_eq!((cr.right, cr.bottom), (w, h), "step {si}: client size");
+            let pts = points_for(h);
+            let immediate: Vec<u32> = pts
+                .iter()
+                .map(|&(x, y)| client_surface_px(host, x, y).expect("window dc sample failed"))
+                .collect();
+            thread::sleep(Duration::from_millis(40));
+            let later: Vec<u32> = pts
+                .iter()
+                .map(|&(x, y)| client_surface_px(host, x, y).expect("window dc sample failed"))
+                .collect();
+            for (i, (&(x, y), (&imm, &lat))) in pts
+                .iter()
+                .zip(immediate.iter().zip(later.iter()))
+                .enumerate()
+            {
+                let [b, g, r, _] = imm.to_le_bytes();
+                assert!(
+                    r as u16 + g as u16 + b as u16 > 24,
+                    "step {si} point {i} ({x},{y}): immediate pixel is black #{r:02x}{g:02x}{b:02x}"
+                );
+                assert!(
+                    px_close(imm, lat, 4),
+                    "step {si} point {i} ({x},{y}): immediate #{imm:08x} != painted #{lat:08x}"
+                );
+            }
+            let mid = client_surface_px(host, mid_x, mid_y).expect("window dc sample failed");
+            assert!(
+                px_close(mid, steady_mid, 4),
+                "step {si}: sidebar middle changed during resize #{mid:08x} vs #{steady_mid:08x}"
+            );
+        }
+        send(host, WM_EXITSIZEMOVE, 0, 0);
+        thread::sleep(Duration::from_millis(120));
+        wait_for("flash test final fit", || pane_fills_host(host, pane, side));
+        // 屏幕路径（按侧栏宽度裁剪 D2D 绑定）与完整 WM_PRINTCLIENT 渲染在侧栏区域应一致。
+        let (cw, _ch, full) = capture_client(host);
+        let at = |x: i32, y: i32| full[(y * cw + x) as usize];
+        for &(x, y) in &points_for(base_h) {
+            let surface = client_surface_px(host, x, y).expect("window dc sample failed");
+            assert!(
+                px_close(surface, at(x, y), 6),
+                "side-only paint mismatch at ({x},{y}): surface #{surface:08x} vs full #{:08x}",
+                at(x, y)
+            );
+        }
+        let mid = client_surface_px(host, mid_x, mid_y).expect("window dc sample failed");
+        assert!(px_close(mid, at(mid_x, mid_y), 6), "side-only paint mismatch at middle");
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(wx_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!("PASS: sidebar repaints synchronously during resize with no black/unpainted frame");
+    });
+}

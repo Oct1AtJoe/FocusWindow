@@ -1755,8 +1755,18 @@ impl Canvas {
         }
     }
 
-    pub unsafe fn paint_host(&mut self, host: HWND, dc: HDC, v: &HostView, l: &Layout) {
-        let r = rect(host);
+    pub unsafe fn paint_host(
+        &mut self,
+        host: HWND,
+        dc: HDC,
+        v: &HostView,
+        l: &Layout,
+        side_only: bool,
+    ) {
+        let mut r = rect(host);
+        if side_only {
+            r.right = r.right.min(l.side_px).max(r.left + 1);
+        }
         let dpi = l.dpi as u32;
         if !self.begin(dc, r, dpi) {
             return;
