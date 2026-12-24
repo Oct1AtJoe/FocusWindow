@@ -336,15 +336,17 @@ unsafe fn alert(w: HWND, s: &str) {
 impl App {
     unsafe fn new(
         host: HWND,
-        canvas: ui::Canvas,
+        mut canvas: ui::Canvas,
         settings: Settings,
         startup_args: updater::StartupArgs,
     ) -> Self {
         let dark = settings.dark();
         client::set_pane_theme(dark);
         let collapsed = settings.collapsed;
+        let glass = desktop::title_style(host, dark, canvas.is_dcomp_active());
+        client::set_pane_glass(glass);
+        canvas.set_glass_host(glass);
         RENDER.with(|cell| *cell.borrow_mut() = Some(Render::new(dark, collapsed, canvas)));
-        desktop::title_style(host, dark);
         RegisterShellHookWindow(host);
         let pulse = notify::Pulse::new();
         let taskbar_badge = notify::TaskbarBadge::new();
@@ -3090,7 +3092,21 @@ impl App {
     unsafe fn theme(&mut self) {
         self.dark = self.settings.dark();
         client::set_pane_theme(self.dark);
-        desktop::title_style(self.host, self.dark);
+        let dcomp_active = RENDER.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|s| s.as_ref().map(|r| r.canvas.is_dcomp_active()))
+                .unwrap_or(false)
+        });
+        let glass = desktop::title_style(self.host, self.dark, dcomp_active);
+        client::set_pane_glass(glass);
+        RENDER.with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                if let Some(r) = s.as_mut() {
+                    r.canvas.set_glass_host(glass);
+                }
+            }
+        });
         if self.tray_popup.is_visible() {
             let unread = self.unread_items();
             self.tray_popup.update_items(self.host, self.dark, unread);
@@ -3465,6 +3481,12 @@ impl App {
                             .unwrap_or(0)
                     }),
                     9 => self.qq_classic_count as isize,
+                    10 => RENDER.with(|c| {
+                        c.try_borrow()
+                            .ok()
+                            .and_then(|s| s.as_ref().map(|r| r.canvas.is_glass_host() as isize))
+                            .unwrap_or(0)
+                    }),
                     _ => 0,
                 };
                 return Some(res);
@@ -3994,7 +4016,7 @@ impl App {
                 self.layout_inner(false);
                 self.taskbar_badge.reapply(w, self.total_unread());
             }
-            WM_SETTINGCHANGE | WM_THEMECHANGED => self.theme(),
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => self.theme(),
             WM_CLOSE => {
                 KillTimer(w, FAST_BADGE_TIMER);
                 KillTimer(w, FIT_TIMER);
@@ -4963,6 +4985,7 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                     7 => r.vis_hwnds.get(lp as usize).copied().unwrap_or(0) as isize,
                     8 => r.canvas.is_dcomp_active() as isize,
                     9 => r.view.qq_classic_count as isize,
+                    10 => r.canvas.is_glass_host() as isize,
                     _ => 0,
                 };
                 Some(v)

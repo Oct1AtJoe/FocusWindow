@@ -9134,3 +9134,75 @@ fn qq_switch_to_classic_while_embedded_detaches_then_reattaches() {
         println!("PASS: embedded QQ switching to classic detaches with guidance, then same-geometry efficiency reattach repaints");
     });
 }
+
+#[test]
+fn isolated_desktop_disables_glass_and_switches_wechat_qq_cleanly() {
+    test_desktop("mica-glass-fallback", |exe, mock, label| unsafe {
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+        let config = exe.with_file_name("FocusWindow.json");
+        fs::write(&config, r#"{"theme":205,"auto_attach_authorized":false}"#).unwrap();
+
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx_hwnd = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        let qq_proc = spawn(&qq, "--exact mock_qq_single", label);
+        let mut qq_hwnd = null_mut();
+        wait_for("mock qq ready", || {
+            qq_hwnd = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ"));
+            !qq_hwnd.is_null()
+        });
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("host discovers both clients", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+
+        // 隔离桌面无 DWM/DComp：必须优雅降级关闭玻璃宿主
+        assert_eq!(send(host, QUERY_STATE, 8, 0), 0, "DComp must be off on isolated desktop");
+        assert_eq!(send(host, QUERY_STATE, 10, 0), 0, "glass host must be off on isolated desktop");
+
+        // 一键接入微信与 QQ（后台窗会离屏 park，先断言两者均已接入容器，再分别切到前台验证 in_host）
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("both attached to panes", || {
+            !GetParent(wx_hwnd).is_null() && !GetParent(qq_hwnd).is_null()
+        });
+
+        // 微信 <-> QQ 切号、折叠/展开侧栏、切深浅色主题，验证状态一致且玻璃仍保持安全关闭
+        let wx_idx = (0..2usize)
+            .find(|&i| send(host, QUERY_STATE, 7, i as isize) as HWND == wx_hwnd)
+            .unwrap();
+        let qq_idx = 1 - wx_idx;
+        send(host, WM_APP + 4, qq_idx, 0);
+        wait_for("switched to QQ", || {
+            send(host, QUERY_STATE, 1, 0) == qq_idx && in_host(host, qq_hwnd)
+        });
+        send(host, WM_APP + 4, wx_idx, 0);
+        wait_for("switched to WeChat", || {
+            send(host, QUERY_STATE, 1, 0) == wx_idx && in_host(host, wx_hwnd)
+        });
+
+        let open_side = send(host, QUERY_STATE, 5, 0);
+        send(host, WM_COMMAND, 111, 0); // TOGGLE_SIDE 折叠
+        wait_for("sidebar collapsed", || send(host, QUERY_STATE, 5, 0) < open_side);
+        send(host, WM_COMMAND, 206, 0); // DARK
+        wait_for("dark theme", || (send(host, QUERY_STATE, 4, 0) & 4) != 0);
+        assert_eq!(send(host, QUERY_STATE, 10, 0), 0, "dark switch on isolated desktop must stay non-glass");
+
+        send(host, WM_COMMAND, 111, 0); // 展开
+        wait_for("sidebar expanded", || send(host, QUERY_STATE, 5, 0) == open_side);
+        send(host, WM_COMMAND, 205, 0); // LIGHT
+        wait_for("light theme", || (send(host, QUERY_STATE, 4, 0) & 4) == 0);
+        assert_ne!(IsWindowVisible(wx_hwnd), 0);
+        assert_ne!(IsWindowVisible(GetParent(wx_hwnd)), 0);
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        assert!(GetParent(wx_hwnd).is_null() && GetParent(qq_hwnd).is_null());
+        drop(wx_proc);
+        drop(qq_proc);
+        let _ = fs::remove_file(&config);
+        let _ = fs::remove_file(&qq);
+        println!("PASS: isolated desktop disables glass host and cleanly handles WeChat/QQ/collapse/theme transitions");
+    });
+}
