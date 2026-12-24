@@ -175,14 +175,84 @@ unsafe fn paint_mock_avatar(w: HWND, dc: HDC) {
     }
 }
 
+unsafe fn paint_mock_digit_one(w: HWND, dc: HDC) {
+    // 复用 src/badge.rs 中真实微信 4.x 侧栏 96 DPI 15×15 数字「1」角标点阵，稳定识别为 Badge::Count(1)。
+    const ART: [&str; 15] = [
+        "      ...      ",
+        "    ........   ",
+        "  ...........  ",
+        "  ............ ",
+        " .....+#...... ",
+        " ....###.......",
+        ".....++#.......",
+        "......+#.......",
+        "......+#.......",
+        " .....+#.......",
+        " .....+#...... ",
+        "  ....+#...... ",
+        "  ...........  ",
+        "   .........   ",
+        "     .....     ",
+    ];
+    let dpi = GetDpiForWindow(w).max(96) as i32;
+    let bg = CreateSolidBrush(0x00201f1f);
+    FillRect(
+        dc,
+        &RECT {
+            left: 35 * dpi / 96,
+            top: 74 * dpi / 96,
+            right: 54 * dpi / 96,
+            bottom: 93 * dpi / 96,
+        },
+        bg,
+    );
+    DeleteObject(bg);
+    let red = CreateSolidBrush(0x005151fa);
+    let pink = CreateSolidBrush(0x00a8a8fc);
+    let white = CreateSolidBrush(0x00ffffff);
+    for (dy, row) in ART.iter().enumerate() {
+        for (dx, ch) in row.chars().enumerate() {
+            let brush = match ch {
+                '.' => red,
+                '+' => pink,
+                '#' => white,
+                _ => continue,
+            };
+            let (dx, dy) = (dx as i32, dy as i32);
+            FillRect(
+                dc,
+                &RECT {
+                    left: (37 + dx) * dpi / 96,
+                    top: (76 + dy) * dpi / 96,
+                    right: (37 + dx + 1) * dpi / 96,
+                    bottom: (76 + dy + 1) * dpi / 96,
+                },
+                brush,
+            );
+        }
+    }
+    DeleteObject(red);
+    DeleteObject(pink);
+    DeleteObject(white);
+}
+
 unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     let parent = GetParent(w);
-    let has_dot = !parent.is_null() && GetWindowLongPtrW(parent, GWLP_USERDATA) != 0;
+    let badge_val = if !parent.is_null() {
+        GetWindowLongPtrW(parent, GWLP_USERDATA)
+    } else {
+        0
+    };
+    let has_dot = badge_val == 1;
+    let has_digit = badge_val == 2;
     match m {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
             paint_mock_badge(w, dc, has_dot);
+            if has_digit {
+                paint_mock_digit_one(w, dc);
+            }
             paint_mock_avatar(parent, dc);
             EndPaint(w, &ps);
             0
@@ -190,6 +260,9 @@ unsafe extern "system" fn mock_sub_proc(w: HWND, m: u32, wp: usize, lp: isize) -
         WM_PRINTCLIENT | WM_PRINT => {
             if GetWindowLongPtrW(w, GWLP_USERDATA) == 0 {
                 paint_mock_badge(w, wp as HDC, has_dot);
+                if has_digit {
+                    paint_mock_digit_one(w, wp as HDC);
+                }
                 paint_mock_avatar(parent, wp as HDC);
             }
             0
@@ -5441,5 +5514,86 @@ fn tray_double_click_debounce_and_detach_refresh() {
         drop(wx2_proc);
         let _ = fs::remove_file(exe.with_extension("json"));
         println!("PASS: tray double-click debounce preserves focus_unread and detach sends WM_MOVE + WM_SIZE(SIZE_RESTORED)");
+    });
+}
+
+#[test]
+fn wechat_fast_badge_clear_and_quiet_window() {
+    test_desktop("wx-fast-badge-clear", |exe, mock, label| unsafe {
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        assert_eq!(send(wx, MOCK_SUB_RENDER, 1, 0), 0);
+
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("FocusWindow.Host"));
+        wait_for("wechat discovered", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 1
+        });
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("wechat attached and active", || in_host(host, wx));
+        let pane = GetParent(wx);
+        let dpi = GetDpiForWindow(pane).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let body_lp = (((px(180) as u16) as isize) << 16) | ((px(180) as u16) as isize);
+        let total_unread = || (send(host, WM_APP + 7, 0, 0) >> 8) as u32;
+
+        // 1) 前台微信显示数字角标「1」后点击正文区：0~180ms 静默期内不抢采清零，停手后 <700ms 快速清零。
+        send(wx, WM_APP, 2, 0);
+        wait_for("wechat digit badge 1 detected", || {
+            total_unread() == 1 && (send(host, WM_APP + 7, 0, 0) & 1) != 0
+        });
+        send(wx, WM_APP, 0, 0);
+        let t0 = Instant::now();
+        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, body_lp);
+        thread::sleep(Duration::from_millis(180));
+        assert_eq!(
+            total_unread(),
+            1,
+            "0~180ms quiet window must skip foreground PrintWindow/PW_RENDERFULLCONTENT"
+        );
+        wait_for("wechat digit badge cleared quickly", || total_unread() == 0);
+        let clear_ms = t0.elapsed();
+        assert!(
+            clear_ms < Duration::from_millis(700),
+            "expected fast badge clear < 700ms, got {}ms",
+            clear_ms.as_millis()
+        );
+
+        // 2) 连续触发微信内部 EVENT_OBJECT_FOCUS 不得无限续杯静默期阻塞清零。
+        send(wx, WM_APP, 2, 0);
+        wait_for("wechat digit badge 1 shown again", || total_unread() == 1);
+        send(wx, WM_APP, 0, 0);
+        let t1 = Instant::now();
+        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, body_lp);
+        let mut cleared_during_focus = false;
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(120));
+            NotifyWinEvent(EVENT_OBJECT_FOCUS, wx, OBJID_CLIENT, CHILDID_SELF as i32);
+            if total_unread() == 0 {
+                cleared_during_focus = true;
+                break;
+            }
+        }
+        if !cleared_during_focus {
+            wait_for("wechat badge clears despite repeated focus events", || {
+                total_unread() == 0
+            });
+        }
+        let focus_clear_ms = t1.elapsed();
+        assert!(
+            focus_clear_ms < Duration::from_millis(850),
+            "repeated EVENT_OBJECT_FOCUS must not stall badge clear, got {}ms",
+            focus_clear_ms.as_millis()
+        );
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(wx_proc);
+        let _ = fs::remove_file(exe.with_extension("json"));
+        println!(
+            "PASS: wechat fast badge clear={}ms (0-180ms quiet), repeated focus clear={}ms",
+            clear_ms.as_millis(),
+            focus_clear_ms.as_millis()
+        );
     });
 }
