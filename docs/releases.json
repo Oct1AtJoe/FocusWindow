@@ -1,0 +1,381 @@
+{
+    "latestTag":  "v1.3.2",
+    "latestDownloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/latest/download/FocusWindow.exe",
+    "generatedAt":  "2026-12-24T14:03:30Z",
+    "releases":  [
+                     {
+                         "tag":  "v1.3.2",
+                         "name":  "Focus Window v1.3.2",
+                         "publishedAt":  "2026-12-24T14:02:48Z",
+                         "date":  "2026-12-24",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.3.2",
+                         "license":  "proprietary",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1714688,
+                                       "sha256":  "4a5b039ad8218f902214e6bd1653a516b5c9a87a465a52fd2711fe2cb0768ba1",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.2/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "新增与优化",
+                                              "items":  [
+                                                            "配置文件迁移至 %APPDATA% 并支持自动迁移：配置保存路径由 EXE 同目录改为 %APPDATA%\\FocusWindow\\FocusWindow.json（免管理员权限、多用户隔离、对齐 macOS）。首次启动时，若新路径不存在且 EXE 同目录存在旧版 FocusWindow.json，将自动原子复制迁移至新路径并保留原文件不动；若新路径已存在则直接使用新路径，绝不覆盖。向下兼容旧版配置与长备注原值保留。"
+                                                        ]
+                                          },
+                                          {
+                                              "title":  "界面与文档",
+                                              "items":  [
+                                                            "设置弹窗与文档更新：设置弹窗底部改为双行完整显示新配置路径（无截断）；同步更新 README 中的配置存储位置与自动迁移说明。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.3.1",
+                         "name":  "Focus Window v1.3.1",
+                         "publishedAt":  "2026-12-24T13:20:47Z",
+                         "date":  "2026-12-24",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.3.1",
+                         "license":  "proprietary",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1697792,
+                                       "sha256":  "40fd1881b010ced4b24053c4c1bd8ba6e35163747dc31e9e8921f0c60423dbb3",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.1/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "新增与优化",
+                                              "items":  [
+                                                            "启动默认不自动吸窗与侧栏零占位：默认关闭「启动时自动接入候选窗口」（旧配置缺省视为关闭，可在「设置」中显式开启）；左侧边栏只显示已接入窗口，不再为未接入窗口保留占位；已接入账号弹出后立即从侧栏移除。",
+                                                            "空态一键接入：未接入任何窗口且后台发现独立微信 / QQ 窗口时，右侧主区直接提供 「一键接入 (N)」 与 「添加账号」 单选接入，也可在「添加账号」弹窗中挑选窗口、刷新发现或启动新客户端。",
+                                                            "添加账号弹窗增强：候选列表支持鼠标滚轮滚动与视口裁剪；接入失败项标红并支持原地「重试」；新增「收起到系统托盘的微信/QQ 无法识别，请先打开主窗口」提示。"
+                                                        ]
+                                          },
+                                          {
+                                              "title":  "修复内容",
+                                              "items":  [
+                                                            "微信硬件角标采样：修复 stale-frame 短路导致角标采样跳过、以及红色分量判定不准确的问题，提升微信角标识别稳定性。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.3.0",
+                         "name":  "Focus Window v1.3.0",
+                         "publishedAt":  "2026-12-24T11:21:05Z",
+                         "date":  "2026-12-24",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.3.0",
+                         "license":  "mit",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1692672,
+                                       "sha256":  "cc85b2108f5e0b10bcbf26339364dd1f11185725ffcea64b80561dee2127911c",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "新增与优化",
+                                              "items":  [
+                                                            "Win11 Mica 玻璃宿主消除微信嵌入灰框：Win11 DWM 下为宿主启用 Mica 玻璃背景，配合 DComp 透明打孔与微信/QQ 容器背景分流，消除微信嵌入态深灰边框；隔离桌面或无 DWM 环境自动回退。",
+                                                            "DirectComposition PureSurface 渲染与灰阶雅黑字体：主窗口切换为 DirectComposition PureSurface 合成渲染并采用灰阶 Microsoft YaHei UI，改善文字清晰度与缩放流畅度。",
+                                                            "托盘逐账号未读弹窗与右键菜单：悬停托盘图标弹出各账号未读预览卡片（支持浅/深色主题、单击/双击定位与自动隐藏），托盘右键菜单提供逐账号快捷定位与操作。",
+                                                            "统一模态弹窗遮罩与备注回填：设置/管理/添加/快捷键等弹窗统一覆盖半透明 Scrim 遮罩，支持点击遮罩外关闭；重命名备注弹窗自动回填当前显示名而不固化默认名称。",
+                                                            "QQ 经典模式检测（含托盘隐藏窗）与效率模式引导：识别可见及托盘隐藏态 QQ 经典模式窗口并按 PID 去重，在添加/管理弹窗与空态引导栏实时同步提示切换效率模式。"
+                                                        ]
+                                          },
+                                          {
+                                              "title":  "修复内容",
+                                              "items":  [
+                                                            "双微信切号空隙与闪屏：调整双微信切号迁回与停放顺序并收窄重绘范围，消除切号时的右侧空隙与底色闪烁。",
+                                                            "侧栏拖拽缩放闪烁与嵌入区 6px 边缘缩放：在 WM_NCPAINT 同步补画侧栏避免拖拽缩放黑帧，恢复嵌入区 6px 边缘/角落缩放、拖边贴合与 PrintWindow 阻塞期的非阻塞调整。",
+                                                            "微信点 × 整组收托盘不脱离：拦截嵌入微信右上角关闭按钮，整组隐藏至系统托盘而不脱离宿主，并按窗口句柄隔离 PrintGate 避免阻塞兄弟账号。",
+                                                            "QQ 切效率模式同尺寸接入白屏：嵌入态 QQ 切至经典模式时自动脱离并提示；效率模式同尺寸再接入通过 1px 扰动状态机强制 Chromium 重绘，修复白屏。",
+                                                            "QQ 浅底角标识别与前台角标清零：按逐行红底跨度限定数字掩码，修复浅色背景下角标圆角像素误判为多位数字；加快微信与 QQ 前台稳态角标清零。",
+                                                            "双微信停放弹出与最小化 QQ 手动弹出：修复停放态双微信及最小化 QQ 手动弹出时的窗口显示与还原状态，避免子窗反向弹出。",
+                                                            "托盘未读弹窗精简：去除托盘未读弹窗中的冗余提示文本。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.2.7",
+                         "name":  "Focus Window v1.2.7",
+                         "publishedAt":  "2026-12-24T01:40:19Z",
+                         "date":  "2026-12-24",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.2.7",
+                         "license":  "mit",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1597952,
+                                       "sha256":  "92976a7e6aece8f54f884ccd6fc32b57e5e92db0ac5cd0226e2640d7c7a5ae84",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.2.7/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "修复内容",
+                                              "items":  [
+                                                            "托盘双击防抖：过滤系统托盘双击序列（WM_LBUTTONDBLCLK 及其余振 / 双击时间窗内重复 WM_LBUTTONUP），防止双击打开未读闪烁托盘图标时在短时间内双触发 open_from_tray() 折断未读定位或切回错号；不影响 OPEN、OPEN_UNREAD、RESTORE_NORMAL 与右键菜单。",
+                                                            "窗口弹出/退出刷新增强：detach() 释放可见且非最小化的独立窗口后，补充非阻塞 WM_SIZE(SIZE_RESTORED) 与 RDW_FRAME 重绘通知（保留真实屏幕坐标 WM_MOVE，不改变窗口真实大小，不加 RDW_UPDATENOW）。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.2.6",
+                         "name":  "Focus Window v1.2.6",
+                         "publishedAt":  "2026-12-23T14:51:18Z",
+                         "date":  "2026-12-23",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.2.6",
+                         "license":  "mit",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1597440,
+                                       "sha256":  "d519895cba245005045b9dec3763b0ac549c62c87162f82625f837faac63cca8",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.2.6/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "修复新电脑首次登录微信时侧栏误缓存默认灰色占位头像且接入后不自动刷新的问题： 引入低饱和灰阶识别与有限次复核预算，首次发现后自动延迟复核、接入后强制重采覆盖早期占位图； 捕获到真实彩色头像后立即收敛清零，真实黑白头像保留显示且在耗尽有限复核预算后彻底停止轮询（零常驻轮询）。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.2.5",
+                         "name":  "Focus Window v1.2.5",
+                         "publishedAt":  "2026-12-23T12:04:04Z",
+                         "date":  "2026-12-23",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.2.5",
+                         "license":  "mit",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1594880,
+                                       "sha256":  "364f2a3c654405a76c0b9dbf82353da79d5a458b875eddcae8e83a5040b355b9",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.2.5/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "修复批量接入后台容器 1×1 占位误缩放（Refs #3）： fit_child()、sync_pending_screen_pos() 与 inspect_control() 跳过 \u003c= 1px 的初始占位容器尺寸，避免新接入后台客户端在首次布局前被 FIT_TIMER 按占位尺寸误缩放； dock_ids() 在保留既有激活账号不变（target != first）时先执行 layout()，确保新接入后台容器立即获得完整嵌入尺寸。",
+                                                            "修复宿主 WM_CLOSE 收至托盘后瞬时焦点回弹唤醒与误切号（Refs #3）： 宿主 WM_CLOSE 隐藏至托盘前设置 control_guard，并在宿主隐藏/最小化期间拦截 400ms 守卫窗内的 EVENT_SYSTEM_FOREGROUND / EVENT_OBJECT_FOCUS 回弹事件，防止双开微信 16ms 内焦点回弹重新唤醒宿主并误切账号，同时保留 400ms 后显式原生唤醒正常生效。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.2.4",
+                         "name":  "Focus Window v1.2.4",
+                         "publishedAt":  "2026-12-23T11:21:11Z",
+                         "date":  "2026-12-23",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.2.4",
+                         "license":  "mit",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1594880,
+                                       "sha256":  "7e743a373486d96536adb4f445d3ecc7709b1b514c28c79d4a371cf968a80bd2",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.2.4/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "启动自动接入提示 Toast 修复：修复启动自动接入完成后 Toast 提示不自动消失、以及最小化/收至托盘再恢复后因 Win32 WFHIDDENPOPUP 复活的问题；",
+                                                            "QQ / 微信切号与离屏容器稳定性加固（Refs #1, #3）： 新增带 in_flight 计数与同线程防放大的 PrintWindow 同步暂停门控，切号后增加 750ms 冷静期并对后台停靠 QQ 降频采样（1350ms）；排空超时后延后切窗/阻止强行弹出，避免撕裂合成树； 切离旧账号前先将焦点归还宿主，持久化复用 per-client 离屏容器并增加后台 QQ Intermediate D3D Window 短暂缺失防抖； 收紧 pane_proc WM_PARENTNOTIFY 焦点保护（兼容合法首次点击/TSF 激活）、过滤离屏 EVENT_OBJECT_FOCUS； 修复 UIA 遍历中途取消与 post_client_click 取消/失活漏发 WM_LBUTTONUP、收紧合成点击误吞保护； 调整 detach() 释放顺序（先发 WM_CANCELMODE 脱离再恢复与销毁容器），并将 fit_child() 改为异步缩放后有限重试（10×120ms）与 sample() 兜底补发真实 WM_MOVE。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.2.3",
+                         "name":  "Focus Window v1.2.3",
+                         "publishedAt":  "2026-12-23T08:57:49Z",
+                         "date":  "2026-12-23",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.2.3",
+                         "license":  "mit",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1583616,
+                                       "sha256":  "c1cf7ed9a7dee26408355dc635aace38b0fbbdd8296ac3de9a3afffc8e745d4e",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.2.3/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "启动时自动接入候选窗口默认开启： 将设置页「启动时自动接入候选窗口」升级为默认开启的单开关（点击直接切换并持久化，兼容旧版配置；此前显式关闭过的仍保持关闭）； 手动打开程序（在宿主窗口显示后接入，保留 QQ NT 顶层输入法 TSF 聚焦）或开机自启时一次性自动接入当前已有的微信与 QQ 窗口，运行期间新开或手动弹出的窗口保持独立不被吸回； 原地自更新重启跳过全量自动接入，仍严格按更新前已接入窗口清单精确恢复。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.2.2",
+                         "name":  "Focus Window v1.2.2",
+                         "publishedAt":  "2026-12-23T08:06:26Z",
+                         "date":  "2026-12-23",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.2.2",
+                         "license":  "mit",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1583104,
+                                       "sha256":  "2e926219be43d0b20e69518c5367c1a677c842b1201e812a75c112c44c163f69",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.2.2/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "修复窗口切回或任务栏恢复时误跳转后台未读账号： 修复当前停留在微信 A、后台微信 B 收到新消息时，切去其他软件再切回 FocusWindow 或最小化后点击任务栏恢复会自动跳转到微信 B 及其未读对话的问题； 现在普通切回窗口与点击任务栏恢复均保持当前账号和对话不变，仅在点击闪烁的托盘图标（FocusWindow / 微信 / QQ 原生托盘）、手动切换到未读账号，或主动触发「查看未读 / 下一个未读」时跳转对应未读对话。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.2.1",
+                         "name":  "Focus Window v1.2.1",
+                         "publishedAt":  "2026-12-23T07:32:45Z",
+                         "date":  "2026-12-23",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.2.1",
+                         "license":  "mit",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1582592,
+                                       "sha256":  "3488a18e3821209d351bfd88bdcc053e4714cbf23b73e2a7b2293e6b1b5580d9",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.2.1/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "新增应用内检查更新与单 EXE 原地自更新： 设置页新增「自动检查更新」开关（默认开启，启动延迟 30 秒首检、每 6 小时静默检查，发现新版仅在侧栏设置按钮显示低打扰提示点）与手动「检查更新」入口； 基于 Windows 原生 WinHTTP（自动跟随系统代理），优先发布页重定向检测避免触发 GitHub API 限流，API 受限时自动降级解析官方 SHA-256； 校验 SHA-256 与 PE64 头后无脚本原地替换重启，退出前安全弹出并在新版启动后按 (HWND, PID, start_time) 精确自动恢复原已嵌入的微信/QQ 窗口。",
+                                                            "修复 QQ 嵌入态输入法候选框漂移：在嵌入与从离屏恢复切换时同步恢复窗口焦点与 TSF 输入法激活，避免候选框漂移至左上角。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.2.0",
+                         "name":  "Focus Window v1.2.0",
+                         "publishedAt":  "2026-12-23T06:31:41Z",
+                         "date":  "2026-12-23",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.2.0",
+                         "license":  "mit",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1426432,
+                                       "sha256":  "4bfe1ac52fe56ea154e06b015e46761001624ba99428c6f581c19f9032f63120",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.2.0/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "修复 Windows 11 切号与点击对话卡滞无响应（Refs #1）： 切换账号或用户在右侧聊天区点击时，立即中断挂起中的 UIA 未读定位，消除抢点与切号冗余全树头像扫描； 窗口标题未读读取改用非阻塞内核直读 InternalGetWindowText，角标后台队列改为按窗口合并去重，并在用户前台点击期间短暂停对活跃窗口发同步 PrintWindow； 将高频托盘闪烁检测（注册表 / Shell_NotifyIconGetRect / BitBlt）迁出宿主 UI 主线程，消除跨进程 SetParent 隐式输入队列冻结； 顶部双击最大化兜底增加标题栏区域（y ≤ 64 DIP）门控，点击会话列表与聊天正文零阻塞。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.1.1",
+                         "name":  "Focus Window v1.1.1",
+                         "publishedAt":  "2026-12-23T03:17:15Z",
+                         "date":  "2026-12-23",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.1.1",
+                         "license":  "mit",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1420288,
+                                       "sha256":  "1e0ae4caca59e75f33bcd0ef54f57fe8d27ee30188a44ed8f9e67d3bd3c049fa",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.1.1/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "更新应用图标为「28 层窗微光」：替换 src/app.ico（11 档 DPI 帧，含 256px PNG）与 src/assets/focus-window.png 为纸雕与叠色层叠窗设计，并同步更新 README 功能速览图。",
+                                                            "其余功能与 v1.1.0 一致。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.1.0",
+                         "name":  "Focus Window v1.1.0",
+                         "publishedAt":  "2026-12-22T12:16:57Z",
+                         "date":  "2026-12-22",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.1.0",
+                         "license":  "mit",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1357824,
+                                       "sha256":  "18a7457205ec2aba84747a0452e194fa0c4a5f244729df588af1bb636c3bf7bd",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.1.0/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "Orbit 灵动悬浮无标题栏重构：移除顶部重复标题栏，微信与 QQ 主窗口直接从顶部（y = 0）铺满右侧承载区；左侧提供可收展悬浮侧栏（收起 88 DIP / 展开 216 DIP）、八向边角缩放、完整深色/浅色/跟随系统主题与悬停无焦点提示卡。",
+                                                            "原生 Direct2D 弹窗与矢量图标：重构设置、窗口管理（含 PID、逐项弹出/接入/重试/定位与批量确认接入）、添加账号、快捷键与退出确认弹窗；微信与 QQ 平台图标改用 Direct2D 原生矢量几何精确渲染官方 SVG，任意缩放与 DPI 下清晰平滑。",
+                                                            "三选一账号标识与后台自动采头像：支持「使用头像」「备注首字（配合 6 色色盘）」「本地头像」三选一；使用头像模式通过 Windows UIA 仅在内存中采集左上角账号头像小区域（绝不落盘、绝不碰聊天区），支持一键接入后后台自动采集、多微信按窗口严格绑定防串号及 QQ 顶栏状态点裁剪避让。",
+                                                            "标题栏联动与防闪烁渲染：拖动已嵌入微信/QQ 顶部标题栏可整体移动主窗口，双击顶部栏支持直接最大化/还原；改用主题色自绘容器并优化最大/最小化单步贴合与离屏停靠，消除 QQ 纯白闪屏与黑条闪烁。",
+                                                            "未读筛选与跨账号遍历：新增侧栏「只看未读」（Alt + U）与「下一个未读」（Alt + ↓），托盘与任务栏未读直达按有效未读数降序路由（同数按侧栏顺序），保留原生微信/QQ 托盘优先对应账号与非聊页自动回消息页能力。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.0.1",
+                         "name":  "Focus Window v1.0.1",
+                         "publishedAt":  "2026-12-22T04:12:56Z",
+                         "date":  "2026-12-22",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.0.1",
+                         "license":  "mit",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1050112,
+                                       "sha256":  "8a091612e3d776bab939e14dd6dea4ba70068b8caf77b184d3a05eab11e63b5c",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.0.1/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "新消息点击直达未读对话：有新消息提醒时，点击 Focus Window 托盘图标、微信/QQ 原生托盘图标或从最小化任务栏恢复并切换到对应账号后，自动通过 Windows UIA 定位并切入左侧会话列表最靠上的普通未读对话。",
+                                                            "精准跳过免打扰与纯红点： 微信 4.x：自动确保在聊天列表页、跳过「消息免打扰」会话与服务号 8×8 纯小红点；UIA 文本未标出单条未读时仅采样非免打扰可见行头像右上角小块角标兜底，且自动绕过微信 Qt 空实现 Invoke/Select 改用不抢占物理鼠标的客户区坐标点击切换。 QQ NT：自动确保在消息列表页、仅匹配普通红角标（q-badge__red），忽略免打扰灰角标（q-badge__grey）。",
+                                                            "无打扰边界：无新消息打开或手动点击侧边栏切换账号时，不改动当前聊天会话；仍不读取右侧聊天正文、进程内存或聊天数据库，不保存截图。"
+                                                        ]
+                                          }
+                                      ]
+                     },
+                     {
+                         "tag":  "v1.0.0",
+                         "name":  "Focus Window v1.0.0",
+                         "publishedAt":  "2026-12-22T02:46:53Z",
+                         "date":  "2026-12-22",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.0.0",
+                         "license":  "mit",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  992256,
+                                       "sha256":  "6884660c4680b9d6851110b2432f900f52ce7ec8aeaa84d6895e4bda2cb907cb",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.0.0/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "主要特性",
+                                              "items":  [
+                                                            "微信 \u0026 QQ 窗口聚合：支持一键接入、单独接入/弹出、拖拽排序、折叠侧边栏与混合 DPI（PMv1/PMv2）容器托管。",
+                                                            "未读角标与托盘联动：右下角托盘整体闪烁提醒、任务栏叠加数字角标（1–9 / 9+）；点击原生微信/QQ 托盘图标直达对应账号，自动收纳已接入 QQ 的独立任务栏按钮。",
+                                                            "跨重启账号记忆：默认编号复用当前空闲最小序号；仅通过 Windows 无障碍接口（UIA）读取微信/QQ 左上角头像按钮公开昵称，重启客户端或系统后自动恢复备注与顺序（不读取进程内存、聊天数据库或聊天内容）。",
+                                                            "外观与体验：深色/浅色/跟随系统主题、Direct2D 悬浮设置卡片与修改备注弹窗、窗口位置大小记忆、开机自启开关。"
+                                                        ]
+                                          }
+                                      ]
+                     }
+                 ]
+}

@@ -1,21 +1,20 @@
-MIT License
+Focus Window — Proprietary Software License / End User License Agreement (EULA)
 
-Copyright (c) 2026 Oct1AtJoe
+Copyright (c) 2026 Oct1AtJoe. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. 授权范围
+自 v1.3.1 起，Focus Window 的编译产物、界面资源、文档及未公开源代码均为专有软件，保留所有权利。作者仅授予你出于个人或内部非商业使用目的，从官方发布渠道（https://github.com/Oct1AtJoe/FocusWindow/releases）下载并运行 FocusWindow.exe 的有限、非独占、不可转让许可。
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+2. 禁止行为
+未经作者书面许可，不得对 v1.3.1 及后续版本执行以下行为：
+- 复制、再分发、转售、出租、出借或再许可本软件及其发布产物；
+- 修改本软件、制作衍生作品或用于商业用途；
+- 对本软件进行反向工程、反编译、反汇编或试图提取源代码（适用法律明文允许的范围除外）；
+- 移除或篡改本软件中的版权声明、许可声明或来源标识。
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+3. 版本许可划分
+- v1.3.0 及更早版本：已按 MIT License 公开发布，原有 MIT 授权仅适用于对应历史版本，相关文本保留于公开仓库 Oct1AtJoe/FocusWindow 的 git 历史中。
+- v1.3.1 及后续版本：适用本专有许可声明，保留所有权利；源代码不再公开，仅以编译产物发布于 Oct1AtJoe/FocusWindow 的 Releases。
+
+4. 免责声明
+本软件按“现状”（AS IS）提供，不附带任何明示或默示担保（包括但不限于适销性、特定用途适用性及不侵权担保）。在适用法律允许的最大范围内，作者不对因使用或无法使用本软件产生的任何直接或间接损失承担责任。

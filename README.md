@@ -10,11 +10,13 @@ Windows 11 x64 原生微信 & QQ 多账号窗口管理器 · Orbit 灵动悬浮�
   <a href="https://github.com/Oct1AtJoe/FocusWindow/releases/latest"><img src="https://img.shields.io/github/v/release/Oct1AtJoe/FocusWindow?style=flat-square&label=Release&color=2563eb" alt="Latest Release" /></a>
   <a href="https://github.com/Oct1AtJoe/FocusWindow/releases"><img src="https://img.shields.io/github/downloads/Oct1AtJoe/FocusWindow/total?style=flat-square&label=Downloads&color=059669" alt="Total Downloads" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square" alt="Platform: Windows 11 x64" />
-  <img src="https://img.shields.io/badge/License-Proprietary%20(v1.3.1%2B)-64748b?style=flat-square" alt="License: Proprietary (v1.3.1+)" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Proprietary%20(v1.3.1%2B)-64748b?style=flat-square" alt="License: Proprietary (v1.3.1+)" /></a>
 </p>
 
 <p>
-  <a href="https://github.com/Oct1AtJoe/FocusWindow/releases/latest"><strong>最新正式版下载</strong></a>
+  <a href="https://oct1atjoe.github.io/FocusWindow/"><strong>官方网站</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/Oct1AtJoe/FocusWindow/releases/latest/download/FocusWindow.exe"><strong>直接下载 EXE</strong></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/Oct1AtJoe/FocusWindow/releases">历史版本与更新日志</a>
   &nbsp;·&nbsp;
@@ -48,7 +50,7 @@ Windows 11 x64 原生微信 & QQ 多账号窗口管理器 · Orbit 灵动悬浮�
 ## 快速上手
 
 1. **前置准备（单实例运行）**：先从其他窗口管理器弹出需要接入的微信或 QQ 窗口；切换 Focus Window 版本时请先从托盘或设置中退出旧版，同一时间仅运行一个实例。
-2. **下载并运行**：前往 [GitHub Releases](https://github.com/Oct1AtJoe/FocusWindow/releases/latest) 下载 `FocusWindow.exe`，放入任意可写目录直接启动，并登录你的微信或 QQ 账号。
+2. **下载并运行**：前往 [Focus Window 官网](https://oct1atjoe.github.io/FocusWindow/#download) 或 [GitHub Releases](https://github.com/Oct1AtJoe/FocusWindow/releases/latest) 下载 `FocusWindow.exe`，放入任意可写目录直接启动，并登录你的微信或 QQ 账号。
 3. **空态一键接入与「添加账号」单选接入**：程序默认不自动吸窗，左侧边栏仅显示已接入窗口（零占位）。当尚未接入任何窗口且后台发现已打开的微信或 QQ 主窗口时，右侧空态会直接显示 **「一键接入 (N)」**（一键收纳全部）与 **「添加账号」**（弹窗支持滚轮滚动，可单独挑选要接入的窗口、重试接入失败项，或直接启动客户端；未检测到安装路径时可手动指定主程序，能否多开由客户端自身决定）。如需启动时自动收纳，可在「设置」中开启「启动时自动接入候选窗口」。
 4. **弹出即移除、收起至托盘与悬停未读浮层**：已接入账号弹出后会恢复独立窗口并立即从左侧边栏移除（不留灰态占位；全部弹出后回到右侧空态）。点击右上角关闭按钮可将管理器收至系统托盘。有未读时悬停托盘图标会弹出自绘未读浮层，按有效未读数降序分开展示各账号未读数（未知条数显示「新消息」，超过 99 显示 `99+`），单击或双击任意账号直接切换并定位其未读会话；托盘右键同样清晰区分 **「恢复窗口」**（保留当前账号与会话）与按账号列出的 **「未读消息」** 快捷项，也可切换主题或 **「退出并恢复所有窗口」**。
 5. **自定义备注与侧栏标识**：已接入账号支持拖拽排序与右键菜单（切换、修改备注与标识、移到首位、弹出窗口）。按 <kbd>F2</kbd> 或右键打开 **「修改备注与标识」**，可在 **使用头像 / 备注首字（6 色色盘）/ 本地头像** 间三选一，并可随时恢复默认编号。
@@ -125,5 +127,5 @@ Windows 11 x64 原生微信 & QQ 多账号窗口管理器 · Orbit 灵动悬浮�
 
 ## 致谢与许可
 
-- 项目开源发布与交流认可 [LINUX DO](https://linux.do) 社区。
-- v1.3.0 及以前版本基于 [MIT License](LICENSE) 开源；v1.3.1 及以后版本保留所有权利，详见 [LICENSE](LICENSE) 说明。
+- 项目发布与交流认可 [LINUX DO](https://linux.do) 社区。
+- v1.3.0 及更早版本曾按 MIT License 公开发布（历史记录保留于本仓库 git 历史）；自 v1.3.1 起为专有软件，保留所有权利，详见 [LICENSE](LICENSE) 说明。
