@@ -1,8 +1,31 @@
 {
-    "latestTag":  "v1.3.5",
+    "latestTag":  "v1.3.6",
     "latestDownloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/latest/download/FocusWindow.exe",
-    "generatedAt":  "2026-12-25T06:22:42Z",
+    "generatedAt":  "2026-12-25T09:58:13Z",
     "releases":  [
+                     {
+                         "tag":  "v1.3.6",
+                         "name":  "Focus Window v1.3.6",
+                         "publishedAt":  "2026-12-25T09:58:10Z",
+                         "date":  "2026-12-25",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.3.6",
+                         "license":  "proprietary",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1788416,
+                                       "sha256":  "bf90d523a3780405b5053a8f28801854359939cf4e78ba0f931157d6f687926a",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.6/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "修复内嵌 QQ 通知无提示音：同步内嵌 QQ 窗口在切至其他应用、最小化、收起至托盘及切换账号时的失活状态，恢复新消息提示音，同时保持切回后的中文输入法与焦点正常。",
+                                                            "修复内嵌 QQ 中文输入法候选框漂移：禁用宿主侧无关 IME/TSF 附着，在切回已接入 QQ 时通过瞬时顶层激活脉冲与无感防闪幕布无缝恢复 TSF 输入状态与候选框定位。"
+                                                        ]
+                                          }
+                                      ]
+                     },
                      {
                          "tag":  "v1.3.5",
                          "name":  "Focus Window v1.3.5",
