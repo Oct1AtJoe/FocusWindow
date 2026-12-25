@@ -1,8 +1,38 @@
 {
-    "latestTag":  "v1.3.2",
+    "latestTag":  "v1.3.3",
     "latestDownloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/latest/download/FocusWindow.exe",
-    "generatedAt":  "2026-12-24T14:03:30Z",
+    "generatedAt":  "2026-12-25T03:18:05Z",
     "releases":  [
+                     {
+                         "tag":  "v1.3.3",
+                         "name":  "Focus Window v1.3.3",
+                         "publishedAt":  "2026-12-25T03:18:02Z",
+                         "date":  "2026-12-25",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.3.3",
+                         "license":  "proprietary",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1737216,
+                                       "sha256":  "e9a080a9cbf3938ca0e4ac318effa591ce367af033921f2f0dc3d41c9e5a9938",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.3/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "修复与稳定性",
+                                              "items":  [
+                                                            "修复 QQ 页面内按 Esc 等触发自身隐藏后卡死：检测到 QQ 自身清除可见态时，不再从外部强行拉显，改为保持隐藏态归还 QQ 原生托盘并恢复顶层坐标，从系统托盘点开 QQ 即可正常恢复、不再出现假可见僵尸卡死；点击 QQ 右上角 × 仍由关闭覆盖层拦截，整窗收至 Focus 托盘保持嵌入。",
+                                                            "加固微信自身隐藏恢复与窗口退出：保留当前可见位交由正规 ShowWindow 发出真实 WM_SHOWWINDOW(TRUE) 唤醒，并消除最小化与任务栏恢复时的过渡动画掉帧。"
+                                                        ]
+                                          },
+                                          {
+                                              "title":  "新增与优化",
+                                              "items":  [
+                                                            "按需提权与跨权限单实例唤醒：需要接入高权限窗口时支持按需提权，并兼容不同权限级别下的单实例窗口激活（#18）。",
+                                                            "添加账号弹窗与自启体验优化：添加账号弹窗新增「一键接入全部」与 432 DIP 紧凑布局，微调弹窗按钮与 1 小时版本检查周期；开机自启（--startup）直接打开主窗口。"
+                                                        ]
+                                          }
+                                      ]
+                     },
                      {
                          "tag":  "v1.3.2",
                          "name":  "Focus Window v1.3.2",
