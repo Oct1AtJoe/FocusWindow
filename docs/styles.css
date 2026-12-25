@@ -1495,6 +1495,13 @@ kbd {
   line-height: 1.65;
 }
 
+.safety-list {
+  margin: 0;
+  padding-inline-start: 1.2em;
+  display: grid;
+  gap: 8px;
+}
+
 /* ==================== FAQ 与许可 ==================== */
 
 .faq-list details p {

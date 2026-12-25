@@ -176,7 +176,7 @@
     const main = el('span', 'rel-summary-main');
     main.append(el('span', 'rel-tag', rel.tag));
     main.append(el('span', 'rel-date', rel.date));
-    main.append(el('span', 'license-chip', rel.license === 'proprietary' ? '专有' : 'MIT 历史版本'));
+    main.append(el('span', 'license-chip', rel.license === 'proprietary' ? '专有' : '历史版本'));
     summary.append(main);
     if (rel.asset && typeof rel.asset.size === 'number') {
       summary.append(el('span', 'rel-size', `${(rel.asset.size / (1024 * 1024)).toFixed(2)} MB`));
@@ -234,7 +234,7 @@
       setText('hero-version', latest.tag);
       setText('hero-size', `${mb} MB`);
       setText('dl-version', latest.tag);
-      setText('dl-license', latest.license === 'proprietary' ? '专有软件' : 'MIT 历史版本');
+      setText('dl-license', latest.license === 'proprietary' ? '专有软件' : '旧版许可');
       setText('dl-filename', latest.asset.name);
       setText('dl-size', formatBytes(latest.asset.size));
       setText('dl-primary-label', `下载 ${latest.tag}`);
