@@ -1,8 +1,32 @@
 {
-    "latestTag":  "v1.3.3",
+    "latestTag":  "v1.3.4",
     "latestDownloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/latest/download/FocusWindow.exe",
-    "generatedAt":  "2026-12-25T03:18:05Z",
+    "generatedAt":  "2026-12-25T04:27:20Z",
     "releases":  [
+                     {
+                         "tag":  "v1.3.4",
+                         "name":  "Focus Window v1.3.4",
+                         "publishedAt":  "2026-12-25T04:27:17Z",
+                         "date":  "2026-12-25",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.3.4",
+                         "license":  "proprietary",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1751040,
+                                       "sha256":  "24384b3a04ebfd7dbafac74413ec1c8ca8ecc383f89b91556ef87b767391a76f",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.4/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "内侧圆角优化：嵌入微信与 QQ 窗口新增内侧左上/左下 20 DIP 抗锯齿圆角，适配浅色/深色主题与窗口缩放。",
+                                                            "QQ 头像与备注优化：优化小图头像缩放清晰度（Lanczos-3 抗振铃锐化采样与整数物理像素对齐）；新接入 QQ 默认采用「备注首字」标识（保留旧配置中已显式设置的头像模式）；修改备注弹窗新增 QQ 头像清晰度提示。",
+                                                            "弹窗排版修复：居中对齐设置弹窗「退出应用」及窗口管理弹窗「刷新列表」「添加账号」按钮；修复设置弹窗底部说明文字压切问题；精简窗口管理弹窗空态提示避免单行裁字。"
+                                                        ]
+                                          }
+                                      ]
+                     },
                      {
                          "tag":  "v1.3.3",
                          "name":  "Focus Window v1.3.3",
