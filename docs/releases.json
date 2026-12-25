@@ -1,8 +1,32 @@
 {
-    "latestTag":  "v1.3.4",
+    "latestTag":  "v1.3.5",
     "latestDownloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/latest/download/FocusWindow.exe",
-    "generatedAt":  "2026-12-25T04:27:20Z",
+    "generatedAt":  "2026-12-25T06:22:42Z",
     "releases":  [
+                     {
+                         "tag":  "v1.3.5",
+                         "name":  "Focus Window v1.3.5",
+                         "publishedAt":  "2026-12-25T06:22:39Z",
+                         "date":  "2026-12-25",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.3.5",
+                         "license":  "proprietary",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1776640,
+                                       "sha256":  "b4b70f0935cdd7c198673459524e1d63f50be8d6d670e85b4dd784516ab7ffb8",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.5/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "Esc 防误脱离保护：在已接入的微信与 QQ 主聊天窗口内屏蔽无修饰 Esc 键，并弹出轻提示引导通过右上角按钮收起窗口（3 秒内不重复提醒）；打开设置/备注弹窗、独立预览窗、独立菜单、使用组合键或切换至其他应用时 Esc 保持正常。",
+                                                            "微信与 QQ 隐藏态安全兜底：修复微信自身隐藏后重新打开窗口可能出现无响应/假死的问题；若客户端绕过 Esc 主动隐藏主窗口，将安全归还至各自原生托盘以保持正常响应。",
+                                                            "稳定性修复：修复后台检测忙碌时可能出现的关闭覆盖层与焦点切换阻塞问题。"
+                                                        ]
+                                          }
+                                      ]
+                     },
                      {
                          "tag":  "v1.3.4",
                          "name":  "Focus Window v1.3.4",
