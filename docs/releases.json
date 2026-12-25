@@ -1,8 +1,31 @@
 {
-    "latestTag":  "v1.3.6",
+    "latestTag":  "v1.3.7",
     "latestDownloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/latest/download/FocusWindow.exe",
-    "generatedAt":  "2026-12-25T09:58:13Z",
+    "generatedAt":  "2026-12-25T15:05:58Z",
     "releases":  [
+                     {
+                         "tag":  "v1.3.7",
+                         "name":  "Focus Window v1.3.7",
+                         "publishedAt":  "2026-12-25T15:05:57Z",
+                         "date":  "2026-12-25",
+                         "url":  "https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.3.7",
+                         "license":  "proprietary",
+                         "asset":  {
+                                       "name":  "FocusWindow.exe",
+                                       "size":  1797120,
+                                       "sha256":  "9d5f9fd7d322c0b750e0d8d120cb1a3e6123188b076a2640280a9ce2bb298ca7",
+                                       "downloadUrl":  "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.7/FocusWindow.exe"
+                                   },
+                         "sections":  [
+                                          {
+                                              "title":  "更新内容",
+                                              "items":  [
+                                                            "添加账号启动后自动接入：在「添加账号」弹窗点击启动微信或 QQ 并登录成功后，3 分钟内自动接入本次新登录的对应主窗口并切换展示（主窗口最小化或收起至托盘时自动唤起），不误吸既有独立窗口或手动弹出窗口；遇到 QQ 经典模式会提示切换「效率模式」并在切换后自动接入，取消手动选择主程序时不再误报启动提示。",
+                                                            "接入失败提示细化：窗口接入失败时在顶部提示中明确展示具体失败阶段与系统错误码，便于快速定位管理员权限或安全软件拦截问题。"
+                                                        ]
+                                          }
+                                      ]
+                     },
                      {
                          "tag":  "v1.3.6",
                          "name":  "Focus Window v1.3.6",
