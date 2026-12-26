@@ -595,8 +595,8 @@ kbd {
     background: transparent;
   }
 
-  .page-main,
-  .site-footer {
+  body .page-main,
+  body .site-footer {
     padding-inline-start: calc(var(--rail-width) + var(--rail-gap) + 32px);
     padding-inline-end: 36px;
   }
@@ -1379,6 +1379,23 @@ kbd {
 
 .shortcuts-table td:last-child {
   color: var(--text-secondary);
+}
+
+.shortcuts-note {
+  margin-block-start: 16px;
+}
+
+.shortcuts-note p {
+  margin: 0;
+}
+
+.shortcuts-note p + p {
+  margin-block-start: 8px;
+}
+
+.key-combo {
+  display: inline-block;
+  white-space: nowrap;
 }
 
 @media (max-width: 680px) {

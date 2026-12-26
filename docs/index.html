@@ -78,7 +78,7 @@
           </svg>
           <span class="nav-label">上手</span>
         </a>
-        <a href="#shortcuts" data-nav="shortcuts">
+        <a href="#shortcuts" data-nav="shortcuts" aria-label="键盘操作">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
             <rect x="3" y="6" width="18" height="12" rx="3"/>
             <line x1="7" y1="10" x2="7.01" y2="10"/>
@@ -86,7 +86,7 @@
             <line x1="15" y1="10" x2="15.01" y2="10"/>
             <line x1="8" y1="14" x2="16" y2="14"/>
           </svg>
-          <span class="nav-label">快捷键</span>
+          <span class="nav-label">键盘操作</span>
         </a>
         <a href="#faq" data-nav="faq">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -448,35 +448,33 @@
       </aside>
     </section>
 
-    <!-- 快捷键速查 -->
+    <!-- 基本键盘操作 -->
     <section class="section" id="shortcuts" aria-labelledby="shortcuts-title">
       <div class="section-head">
-        <h2 id="shortcuts-title">快捷键速查</h2>
-        <p class="section-desc">焦点在左侧栏时生效；光标进入聊天输入框后，按键交给微信 / QQ 处理。</p>
+        <h2 id="shortcuts-title">基本键盘操作</h2>
+        <p class="section-desc">焦点在左侧栏（非输入区）时生效；光标进入微信 / QQ 聊天输入框后，按键交给客户端自行处理。</p>
       </div>
 
       <table class="shortcuts-table">
-        <caption class="visually-hidden">快捷键列表</caption>
+        <caption class="visually-hidden">基本键盘操作列表</caption>
         <thead>
           <tr>
-            <th scope="col">快捷键</th>
+            <th scope="col">按键</th>
             <th scope="col">作用</th>
           </tr>
         </thead>
         <tbody>
-          <tr><td><kbd>Tab</kbd> / <kbd>Shift</kbd> + <kbd>Tab</kbd></td><td>在侧栏按钮和账号间移动焦点</td></tr>
-          <tr><td><kbd>↑</kbd> / <kbd>↓</kbd></td><td>选择账号（不立即切换）</td></tr>
-          <tr><td><kbd>Enter</kbd> / <kbd>Space</kbd></td><td>确认</td></tr>
-          <tr><td><kbd>Alt</kbd> + <kbd>B</kbd></td><td>收起或展开侧栏</td></tr>
-          <tr><td><kbd>Alt</kbd> + <kbd>U</kbd></td><td>只看有未读的账号</td></tr>
-          <tr><td><kbd>Alt</kbd> + <kbd>↓</kbd></td><td>跳到下一个有未读的会话（跳过免打扰）</td></tr>
-          <tr><td><kbd>Shift</kbd> + <kbd>F10</kbd></td><td>打开当前账号右键菜单</td></tr>
-          <tr><td><kbd>F2</kbd></td><td>修改备注和侧栏图标</td></tr>
-          <tr><td><kbd>Ctrl</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd></td><td>调整账号顺序</td></tr>
-          <tr><td><kbd>F5</kbd></td><td>重新查找已打开的窗口</td></tr>
-          <tr><td><kbd>Esc</kbd></td><td>关闭弹窗或菜单</td></tr>
+          <tr><td><kbd>Tab</kbd> / <span class="key-combo"><kbd>Shift</kbd> + <kbd>Tab</kbd></span></td><td>在侧栏按钮和账号间移动焦点</td></tr>
+          <tr><td><kbd>↑</kbd> / <kbd>↓</kbd></td><td>只移动账号焦点（不立即切换账号）</td></tr>
+          <tr><td><kbd>Enter</kbd> / <kbd>Space</kbd></td><td>激活当前焦点按钮或切换到选中账号</td></tr>
+          <tr><td><kbd>Esc</kbd></td><td>取消焦点环，或关闭弹窗与菜单</td></tr>
         </tbody>
       </table>
+
+      <div class="compat-note shortcuts-note">
+        <p>在侧栏点击收展、只看未读或下一个未读。拖动账号可调整顺序，右键点击账号可修改备注。打开「添加账号」并点击「刷新发现」即可重新查找窗口。托盘操作保持不变。</p>
+        <p>上面的基本操作会保留。下一版将移除侧栏专用快捷键和设置中的「快捷键」入口。</p>
+      </div>
     </section>
 
     <!-- 常见问题 -->
